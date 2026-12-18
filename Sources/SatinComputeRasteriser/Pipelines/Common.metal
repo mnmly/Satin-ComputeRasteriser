@@ -15,10 +15,10 @@ inline float uintToDepthReverseZ(uint depth) {
     return float(depth) / float(CR_MAX_DEPTH - 1u);
 }
 
-inline int pointFootprintRadius(
-    float3 point,
-    RasterFile file,
-    float4x4 viewMatrix,
+// Splat diameter in pixels for a point at view-space position `viewPos`,
+// clamped to the configured [minimum, maximum] range.
+inline float pointSizeInPixels(
+    float3 viewPos,
     float4x4 projectionMatrix,
     int2 screenSize,
     int pointSizeMode,
@@ -26,8 +26,6 @@ inline int pointFootprintRadius(
     float maximumPointSize,
     float pointSizeScale
 ) {
-    const float3 worldPoint = (file.world * float4(point, 1.0)).xyz;
-    const float4 viewPos = viewMatrix * float4(worldPoint, 1.0);
     const float lo = max(min(minimumPointSize, maximumPointSize), 1.0);
     const float hi = max(max(minimumPointSize, maximumPointSize), lo);
 
@@ -49,15 +47,37 @@ inline int pointFootprintRadius(
         if (ortho) {
             pointSize = pointSizeScale;
         } else {
-            const float viewDistance = max(length(viewPos.xyz), 0.000001);
+            const float viewDistance = max(length(viewPos), 0.000001);
             pointSize = pointSizeScale / viewDistance;
         }
     }
     if (!isfinite(pointSize)) {
         pointSize = lo;
     }
-    pointSize = clamp(pointSize, lo, hi);
+    return clamp(pointSize, lo, hi);
+}
+
+inline int footprintRadiusForPointSize(float pointSize) {
     return clamp(int(ceil(max(pointSize - 1.0, 0.0) * 0.5)), 0, 16);
+}
+
+inline int pointFootprintRadius(
+    float3 point,
+    RasterFile file,
+    float4x4 viewMatrix,
+    float4x4 projectionMatrix,
+    int2 screenSize,
+    int pointSizeMode,
+    float minimumPointSize,
+    float maximumPointSize,
+    float pointSizeScale
+) {
+    const float3 worldPoint = (file.world * float4(point, 1.0)).xyz;
+    const float3 viewPos = (viewMatrix * float4(worldPoint, 1.0)).xyz;
+    return footprintRadiusForPointSize(pointSizeInPixels(
+        viewPos, projectionMatrix, screenSize,
+        pointSizeMode, minimumPointSize, maximumPointSize, pointSizeScale
+    ));
 }
 
 inline bool insidePointFootprint(int2 offset, int radius) {

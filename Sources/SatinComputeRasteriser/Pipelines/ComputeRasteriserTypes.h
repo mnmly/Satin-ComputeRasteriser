@@ -28,7 +28,10 @@ typedef struct {
     uint lodCum23;
     uint lodCum45;
     uint lodCum67;
-    uint padding7;
+    // 1 + octree depth for a batch that is one layer of an additive LOD
+    // hierarchy (its ancestors' batches cover the same region); 0 for a
+    // standalone batch. Mirrors RasterBatch.padding7 on the Swift side.
+    uint additiveLodDepth;
     uint padding8;
 } RasterBatch;
 

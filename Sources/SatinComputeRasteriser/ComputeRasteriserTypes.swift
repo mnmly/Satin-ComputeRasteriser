@@ -36,6 +36,30 @@ public struct ComputeRasteriserConfiguration: Sendable {
     /// renderer. ``lodBias`` and ``enableLODDither`` are ignored when off.
     public var enableCLOD: Bool
     public var enableLODDither: Bool
+    /// Upper bound on how many times over a batch's splats may cover the
+    /// pixels of its projected footprint — for one-pixel points, the number of
+    /// points drawn per pixel. `0` removes the bound.
+    ///
+    /// A streamed cloud keeps far more points resident than the viewport has
+    /// pixels, and the pixel-size LOD ramp alone lets nearly all of them
+    /// through, so the depth and colour passes spend most of their time on
+    /// points that land on already-covered pixels. With a bound set, the cull
+    /// pass thins each batch — coarsest LOD levels first, the marginal level
+    /// subsampled evenly — until its splats cover its footprint about this
+    /// many times. Larger points cover more pixels each, so fewer of them are
+    /// kept. Batches already sparser than that are untouched; cost becomes
+    /// proportional to the viewport instead of to what is resident.
+    ///
+    /// Batches that declare a place in an additive LOD hierarchy (see
+    /// ``RasterBatch/additiveLODDepth``; streamed COPC clouds do) are bounded
+    /// as a stack: a fine node is thinned by what its coarser ancestors
+    /// already contribute, and skipped once they saturate the bound. Other
+    /// overlapping batches (separate clouds, surfaces behind one another) are
+    /// each bounded on their own, so the per-pixel total can exceed this
+    /// value. Lower values trade averaging quality (anti-aliasing) for speed.
+    /// Requires ``enableCLOD`` and level-bucketed batches; legacy batches
+    /// without cumulative LOD counts are drawn in full.
+    public var maxPointsPerPixel: Float
     public var holeFillIterations: Int
     public var colorizeChunks: Bool
     public var colorizeOverdraw: Bool
@@ -115,7 +139,8 @@ public struct ComputeRasteriserConfiguration: Sendable {
         writesSceneDepth: Bool = true,
         motionBlur: Float = 0.0,
         motionBlurSamples: Int = 8,
-        motionBlurMaxSpread: Float = 64.0
+        motionBlurMaxSpread: Float = 64.0,
+        maxPointsPerPixel: Float = 0.0
     ) {
         self.mode = mode
         self.depthTolerance = depthTolerance
@@ -138,6 +163,7 @@ public struct ComputeRasteriserConfiguration: Sendable {
         self.motionBlur = motionBlur
         self.motionBlurSamples = motionBlurSamples
         self.motionBlurMaxSpread = motionBlurMaxSpread
+        self.maxPointsPerPixel = maxPointsPerPixel
     }
 }
 
@@ -220,6 +246,26 @@ public struct RasterBatch: Sendable {
         padding4 = UInt32(counts[2]) | (UInt32(counts[3]) << 16)
         padding5 = UInt32(counts[4]) | (UInt32(counts[5]) << 16)
         padding6 = UInt32(counts[6]) | (UInt32(counts[7]) << 16)
+    }
+}
+
+extension RasterBatch {
+    /// The batch's depth in an additive LOD hierarchy, or `nil` for a
+    /// standalone batch.
+    ///
+    /// In an additive hierarchy such as a COPC octree, a node holds only the
+    /// points that refine its ancestors: full density anywhere is the union
+    /// of a node and every node above it. Marking a batch with its node's
+    /// depth (root = 0) tells the cull pass that coarser batches already
+    /// cover the same pixels, so
+    /// ``ComputeRasteriserConfiguration/maxPointsPerPixel`` can bound the
+    /// *stack* of levels instead of each level on its own — and skip a fine
+    /// batch outright once its ancestors saturate the bound. Only set this
+    /// when the ancestors are resident whenever the batch is; otherwise the
+    /// skipped batch leaves a hole. Stored in ``padding7`` as `depth + 1`.
+    public var additiveLODDepth: Int? {
+        get { padding7 == 0 ? nil : Int(padding7) - 1 }
+        set { padding7 = newValue.map { UInt32(max(0, $0)) + 1 } ?? 0 }
     }
 }
 

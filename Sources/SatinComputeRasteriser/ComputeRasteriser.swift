@@ -206,25 +206,12 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
         }
 
         let viewProjection = camera.projectionMatrix * camera.viewMatrix
-        let screenSize = SIMD2<UInt32>(UInt32(max(viewport.z, 0)), UInt32(max(viewport.w, 0)))
 
-        cullProcessor.screenSize = screenSize
-        cullProcessor.viewMatrix = camera.viewMatrix
-        cullProcessor.projectionMatrix = camera.projectionMatrix
-        cullProcessor.enableFrustumCulling = configuration.enableFrustumCulling
-        cullProcessor.lodBias = configuration.lodBias
-        cullProcessor.enableCLOD = configuration.enableCLOD
-
-        for processor in [depthProcessor, nearestDepthProcessor, nearestIndexProcessor, colorProcessor] {
-            processor.screenSize = screenSize
-            processor.viewMatrix = camera.viewMatrix
-            processor.projectionMatrix = camera.projectionMatrix
-            processor.pointSizeMode = configuration.pointSizeMode
-            processor.minimumPointSize = configuration.minimumPointSize
-            processor.maximumPointSize = configuration.maximumPointSize
-            processor.pointSizeScale = configuration.pointSizeScale
-            processor.lodDither = configuration.enableLODDither
-        }
+        configureCull(camera: camera)
+        configurePointPasses(
+            [depthProcessor, nearestDepthProcessor, nearestIndexProcessor, colorProcessor],
+            camera: camera
+        )
 
         depthProcessor.applyDisplacement = configuration.applyDisplacement
         colorProcessor.applyDisplacement = configuration.applyDisplacement
@@ -390,12 +377,7 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
                 encoder.label = "\(label).Cull"
                 cullProcessor.update()
                 for cloud in culledClouds {
-                    cullProcessor.batchCount = cloud.batchCount
-                    cullProcessor.batchesBuffer = cloud.batchesBuffer
-                    cullProcessor.filesBuffer = cloud.filesBuffer
-                    cullProcessor.filesBufferOffset = cloud.filesBufferOffset
-                    cullProcessor.visibleBuffer = cloud.visibleBatchesBuffer
-                    cullProcessor.counterBuffer = cloud.cullCounterBuffer
+                    bindCull(cloud)
                     cullProcessor.encode(into: encoder, isReady: cullProcessor.isEncodeReady)
                 }
                 encoder.endEncoding()
@@ -525,7 +507,7 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
     // and pick paths only — the HQ-average path merges these per phase across all
     // clouds in `encodeHighQualityAverage`.
     private func runCullPass(_ commandBuffer: MTLCommandBuffer, cloud: ComputeRasteriserPointCloud) -> Bool {
-        guard let visibleBuffer = cloud.visibleBatchesBuffer,
+        guard cloud.visibleBatchesBuffer != nil,
               let counterBuffer = cloud.cullCounterBuffer,
               let indirectArgsBuffer = cloud.cullIndirectArgsBuffer
         else { return false }
@@ -537,12 +519,7 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
             blit.endEncoding()
         }
 
-        cullProcessor.batchCount = cloud.batchCount
-        cullProcessor.batchesBuffer = cloud.batchesBuffer
-        cullProcessor.filesBuffer = cloud.filesBuffer
-        cullProcessor.filesBufferOffset = cloud.filesBufferOffset
-        cullProcessor.visibleBuffer = visibleBuffer
-        cullProcessor.counterBuffer = counterBuffer
+        bindCull(cloud)
         cullProcessor.update(commandBuffer)
 
         cullFinalizeProcessor.counterBuffer = counterBuffer
@@ -554,20 +531,29 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
 
     // MARK: - Per-point picking
 
-    /// Configure the cull + nearest-pass processors for `camera` at the current
-    /// viewport, mirroring the subset of ``update(renderContext:camera:viewport:index:)``
-    /// the nearest-index pass relies on. Lets ``pickPointIndex(atNDC:in:camera:)``
-    /// run outside the live update/encode cycle.
-    private func configureNearestProcessors(camera: Camera) {
-        let screenSize = SIMD2<UInt32>(UInt32(max(viewport.z, 0)), UInt32(max(viewport.w, 0)))
+    /// Push the camera and the cull-related configuration to the cull pass.
+    /// Runs every frame (and before every pick), so nothing here needs a
+    /// separate "configuration changed" path.
+    private func configureCull(camera: Camera) {
         cullProcessor.screenSize = screenSize
         cullProcessor.viewMatrix = camera.viewMatrix
         cullProcessor.projectionMatrix = camera.projectionMatrix
         cullProcessor.enableFrustumCulling = configuration.enableFrustumCulling
         cullProcessor.lodBias = configuration.lodBias
         cullProcessor.enableCLOD = configuration.enableCLOD
+        cullProcessor.maxPointsPerPixel = configuration.maxPointsPerPixel
+        cullProcessor.lodDither = configuration.enableLODDither
+        cullProcessor.pointSizeMode = configuration.pointSizeMode
+        cullProcessor.minimumPointSize = configuration.minimumPointSize
+        cullProcessor.maximumPointSize = configuration.maximumPointSize
+        cullProcessor.pointSizeScale = configuration.pointSizeScale
+    }
 
-        for processor in [nearestDepthProcessor, nearestIndexProcessor] {
+    /// Push the camera and the point-sizing configuration to the given
+    /// point-drawing passes (depth, colour, nearest-depth, nearest-index all
+    /// share ``DepthPassProcessor``'s projection + footprint uniforms).
+    private func configurePointPasses(_ processors: [DepthPassProcessor], camera: Camera) {
+        for processor in processors {
             processor.screenSize = screenSize
             processor.viewMatrix = camera.viewMatrix
             processor.projectionMatrix = camera.projectionMatrix
@@ -577,6 +563,10 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
             processor.pointSizeScale = configuration.pointSizeScale
             processor.lodDither = configuration.enableLODDither
         }
+    }
+
+    private var screenSize: SIMD2<UInt32> {
+        SIMD2<UInt32>(UInt32(max(viewport.z, 0)), UInt32(max(viewport.w, 0)))
     }
 
     /// Pick the front-most resident point of `cloud` under a viewport location,
@@ -622,7 +612,10 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
         let pyFromBottom = Int((ndc.y * 0.5 + 0.5) * Float(height))
         let py = min(max(height - 1 - pyFromBottom, 0), height - 1)
 
-        configureNearestProcessors(camera: camera)
+        // The pick runs outside the live update/encode cycle, so it sets up
+        // the passes it uses itself.
+        configureCull(camera: camera)
+        configurePointPasses([nearestDepthProcessor, nearestIndexProcessor], camera: camera)
         cloud.updateFiles(viewProjection: camera.projectionMatrix * camera.viewMatrix, modelMatrix: cloud.worldMatrix)
 
         // Point clouds are sparse: the exact cursor pixel often has no rendered
@@ -670,16 +663,7 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
     }
 
     public func draw(renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) {
-        let finalTexture = holeFillResultTexture ?? outputTexture
-        guard let finalTexture else { return }
-        if configuration.writesSceneDepth, let depthTexture {
-            postDepthMaterial.set(finalTexture, index: FragmentTextureIndex.Custom1)
-            postDepthMaterial.set(depthTexture, index: FragmentTextureIndex.Custom2)
-            postDepthProcessor.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
-        } else {
-            postMaterial.set(finalTexture, index: FragmentTextureIndex.Custom1)
-            postProcessor.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
-        }
+        composite(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer, viewport: nil)
     }
 
     /// Variant that composites onto a specific sub-region of the render target,
@@ -691,24 +675,44 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
         commandBuffer: MTLCommandBuffer,
         viewport: MTLViewport
     ) {
-        let finalTexture = holeFillResultTexture ?? outputTexture
-        guard let finalTexture else { return }
+        composite(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer, viewport: viewport)
+    }
+
+    private func composite(
+        renderPassDescriptor: MTLRenderPassDescriptor,
+        commandBuffer: MTLCommandBuffer,
+        viewport: MTLViewport?
+    ) {
+        guard let finalTexture = holeFillResultTexture ?? outputTexture else { return }
+        let material: SourceMaterial
+        let processor: PostProcessEncoder
         if configuration.writesSceneDepth, let depthTexture {
-            postDepthMaterial.set(finalTexture, index: FragmentTextureIndex.Custom1)
-            postDepthMaterial.set(depthTexture, index: FragmentTextureIndex.Custom2)
-            postDepthProcessor.draw(
+            material = postDepthMaterial
+            processor = postDepthProcessor
+            material.set(depthTexture, index: FragmentTextureIndex.Custom2)
+        } else {
+            material = postMaterial
+            processor = postProcessor
+        }
+        material.set(finalTexture, index: FragmentTextureIndex.Custom1)
+        if let viewport {
+            processor.draw(
                 renderPassDescriptor: renderPassDescriptor,
                 commandBuffer: commandBuffer,
                 viewports: [viewport]
             )
         } else {
-            postMaterial.set(finalTexture, index: FragmentTextureIndex.Custom1)
-            postProcessor.draw(
-                renderPassDescriptor: renderPassDescriptor,
-                commandBuffer: commandBuffer,
-                viewports: [viewport]
-            )
+            processor.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
         }
+    }
+
+    private func bindCull(_ cloud: ComputeRasteriserPointCloud) {
+        cullProcessor.batchCount = cloud.batchCount
+        cullProcessor.batchesBuffer = cloud.batchesBuffer
+        cullProcessor.filesBuffer = cloud.filesBuffer
+        cullProcessor.filesBufferOffset = cloud.filesBufferOffset
+        cullProcessor.visibleBuffer = cloud.visibleBatchesBuffer
+        cullProcessor.counterBuffer = cloud.cullCounterBuffer
     }
 
     private func bind(_ cloud: ComputeRasteriserPointCloud, to processor: DepthPassProcessor, pixelBuffer: MTLBuffer) {
@@ -837,22 +841,12 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
         return resources
     }
 
+    /// Only the resolve background needs pushing here: every other setting is
+    /// re-read from ``configuration`` each frame in
+    /// ``update(renderContext:camera:viewport:index:)``.
     private func applyConfiguration() {
         resolveProcessor.backgroundColor = configuration.backgroundColor
         nearestResolveProcessor.backgroundColor = configuration.backgroundColor
-        cullProcessor.enableFrustumCulling = configuration.enableFrustumCulling
-        cullProcessor.lodBias = configuration.lodBias
-        cullProcessor.enableCLOD = configuration.enableCLOD
-        for processor in [depthProcessor, nearestDepthProcessor, nearestIndexProcessor, colorProcessor] {
-            processor.pointSizeMode = configuration.pointSizeMode
-            processor.minimumPointSize = configuration.minimumPointSize
-            processor.maximumPointSize = configuration.maximumPointSize
-            processor.pointSizeScale = configuration.pointSizeScale
-            processor.lodDither = configuration.enableLODDither
-        }
-        colorProcessor.depthTolerance = configuration.depthTolerance
-        colorProcessor.colorizeChunks = configuration.colorizeChunks
-        colorProcessor.colorizeOverdraw = configuration.colorizeOverdraw
     }
 
     private func makeOutputTexture(width: Int, height: Int, label: String) -> MTLTexture? {

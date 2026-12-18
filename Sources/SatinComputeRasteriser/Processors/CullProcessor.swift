@@ -35,6 +35,38 @@ open class CullProcessor: BaseComputeRasteriserProcessor {
         didSet { set("enableCLOD", enableCLOD ? 1 : 0) }
     }
 
+    /// Density cap for the draw passes, in points per pixel of a batch's
+    /// projected footprint; `0` disables it. See
+    /// ``ComputeRasteriserConfiguration/maxPointsPerPixel``.
+    public var maxPointsPerPixel: Float = 0 {
+        didSet { set("maxPointsPerPixel", maxPointsPerPixel) }
+    }
+
+    /// Mirrors the draw passes' dither flag: with dither off a fractional LOD
+    /// threshold can't subsample a level, so the density cap rounds up to
+    /// whole levels instead.
+    public var lodDither: Bool = true {
+        didSet { set("lodDither", lodDither ? 1 : 0) }
+    }
+
+    // Point sizing, mirrored from the draw passes so the density cap can
+    // account for how many pixels each splat covers.
+    public var pointSizeMode: PointSizeMode = .screenSpace {
+        didSet { set("pointSizeMode", Int(pointSizeMode.rawValue)) }
+    }
+
+    public var minimumPointSize: Float = 1.0 {
+        didSet { set("minimumPointSize", minimumPointSize) }
+    }
+
+    public var maximumPointSize: Float = 1.0 {
+        didSet { set("maximumPointSize", maximumPointSize) }
+    }
+
+    public var pointSizeScale: Float = 1.0 {
+        didSet { set("pointSizeScale", pointSizeScale) }
+    }
+
     public var batchesBuffer: MTLBuffer? { didSet { set(batchesBuffer, index: .Custom0) } }
     public var filesBuffer: MTLBuffer? { didSet { set(filesBuffer, index: .Custom1) } }
     /// Byte offset into ``filesBuffer`` for the current ring slot. Bound on
@@ -61,6 +93,12 @@ open class CullProcessor: BaseComputeRasteriserProcessor {
         set("enableFrustumCulling", enableFrustumCulling ? 1 : 0)
         set("lodBias", lodBias)
         set("enableCLOD", enableCLOD ? 1 : 0)
+        set("maxPointsPerPixel", maxPointsPerPixel)
+        set("lodDither", lodDither ? 1 : 0)
+        set("pointSizeMode", Int(pointSizeMode.rawValue))
+        set("minimumPointSize", minimumPointSize)
+        set("maximumPointSize", maximumPointSize)
+        set("pointSizeScale", pointSizeScale)
     }
 
     var isEncodeReady: Bool {
