@@ -10,8 +10,9 @@ import simd
 /// The renderer package stays free of PDAL/lazperf; this adapter is the
 /// glue layer where the streaming driver and the GPU residency pool meet.
 /// Per frame: submit the camera view, drain the driver's `(added, removed)`
-/// delta, free evicted slots, upload up to ``maxChunkUploadsPerTick`` new
-/// chunks (the remainder carries over to later ticks), and commit once at
+/// delta, free evicted slots, upload new chunks up to the per-tick caps
+/// (``maxChunkUploadsPerTick``, ``maxPointUploadsPerTick``; the remainder
+/// carries over to later ticks), and commit once at
 /// the end of the tick so a residency churn costs one buffer flush rather
 /// than one per chunk.
 public final class StreamingAdapter {
@@ -24,6 +25,13 @@ public final class StreamingAdapter {
     /// burst drain doesn't pay an O(n) `removeFirst` per chunk.
     private var pendingAdds: [ResidentChunk] = []
     private var pendingCursor: Int = 0
+    /// IDs of the unconsumed entries in ``pendingAdds``.
+    private var pendingIDs: Set<ChunkID> = []
+    /// The view most recently handed to the source. Every `submit` drops the
+    /// source's settled flag until its driver next ticks, so resubmitting an
+    /// unchanged view each frame would make
+    /// `StreamingPointCloudSource.isResidencySettled` flicker for a still camera.
+    private var lastSubmittedView: StreamingCameraView?
 
     /// Number of chunks currently resident in the slot pool.
     public private(set) var residentChunks: Int = 0
@@ -41,11 +49,30 @@ public final class StreamingAdapter {
     public private(set) var lastError: String?
     /// Bounds how many newly-streamed chunks are uploaded (memcpy'd to the
     /// GPU slot pool) per ``update(camera:viewport:)`` call. A residency
-    /// burst of dozens of chunks would otherwise upload — and hitch — in a
-    /// single frame; chunks past the cap carry over to subsequent ticks.
-    /// Set to `Int.max` to restore the old unbounded, upload-everything-now
-    /// behavior.
-    public var maxChunkUploadsPerTick: Int = 4
+    /// burst would otherwise upload — and hitch — in a single frame; chunks
+    /// past the cap carry over to subsequent ticks. The tick also stops once
+    /// ``maxPointUploadsPerTick`` is reached, whichever comes first.
+    public var maxChunkUploadsPerTick: Int = 64
+
+    /// Bounds how many points are uploaded per ``update(camera:viewport:)``
+    /// call. Upload cost is a memcpy of 17 bytes per point, so this — rather
+    /// than the chunk count, which says nothing about chunk size — is what
+    /// bounds the time a tick spends on the render thread. The default is
+    /// roughly a millisecond of copying; at 60 ticks a second it still moves
+    /// tens of millions of points a second, so decode, not upload, sets how
+    /// fast a view streams in. At least one chunk is uploaded per tick.
+    public var maxPointUploadsPerTick: Int = 500_000
+
+    /// Whether uploaded batches are tagged with their octree depth
+    /// (`RasterBatch.additiveLODDepth`), letting
+    /// `ComputeRasteriserConfiguration.maxPointsPerPixel` skip fine nodes
+    /// whose ancestors already cover the screen densely enough.
+    ///
+    /// That is only sound while a node's ancestors are resident whenever it
+    /// is, which SwiftPDAL guarantees by default
+    /// (`StreamingOptions.enforceHierarchyResidency`). Set this to `false`
+    /// *before the first update* for a source opened with that option off.
+    public var tagsBatchesWithHierarchyDepth: Bool = true
 
     /// Creates an adapter that owns no resources of its own — it merely
     /// routes data between `source` and `cloud`.
@@ -83,7 +110,10 @@ public final class StreamingAdapter {
             viewProjection: camera.projectionMatrix * camera.viewMatrix,
             pixelScale: scale
         )
-        source.submit(view: view)
+        if view != lastSubmittedView {
+            source.submit(view: view)
+            lastSubmittedView = view
+        }
 
         let delta = source.pollLatest()
         guard delta != nil || pendingCursor < pendingAdds.count else { return }
@@ -110,12 +140,19 @@ public final class StreamingAdapter {
                 }
                 let removedIDs = Set(delta.removed)
                 pendingAdds.removeAll { removedIDs.contains($0.id) }
+                pendingIDs.subtract(removedIDs)
             }
             if !slotsToFree.isEmpty {
                 cloud.removeBatches(slots: slotsToFree, commit: false)
                 dirty = true
             }
-            pendingAdds.append(contentsOf: delta.added)
+            // A source can publish a chunk that is already resident or queued
+            // (seen with SwiftPDAL on large files). Uploading it again would
+            // overwrite the chunk's slot record and strand the slots it
+            // already holds — a leak that only ends when the pool is full.
+            for chunk in delta.added where slotsByChunk[chunk.id] == nil {
+                if pendingIDs.insert(chunk.id).inserted { pendingAdds.append(chunk) }
+            }
         }
 
         // Upload at most `maxChunkUploadsPerTick` chunks this frame; the rest
@@ -123,9 +160,12 @@ public final class StreamingAdapter {
         // main-thread memcpy cost when a residency burst brings in dozens of
         // chunks at once.
         var uploaded = 0
-        while uploaded < maxChunkUploadsPerTick, pendingCursor < pendingAdds.count {
+        var uploadedPoints = 0
+        while uploaded < maxChunkUploadsPerTick, pendingCursor < pendingAdds.count,
+              uploaded == 0 || uploadedPoints < maxPointUploadsPerTick {
             let chunk = pendingAdds[pendingCursor]
-            let batches = chunk.batches.map(Self.toRasterBatch)
+            let depth = tagsBatchesWithHierarchyDepth ? chunk.id.depth : nil
+            let batches = chunk.batches.map { Self.toRasterBatch($0, depth: depth) }
             if cloud.freeSlotCount < batches.count {
                 // A chunk wider than the entire pool can never fit — that's a
                 // configuration error (the pool is smaller than a single
@@ -134,6 +174,7 @@ public final class StreamingAdapter {
                 if batches.count > cloud.batchCount {
                     lastError = "chunk needs \(batches.count) slots but pool capacity is \(cloud.batchCount); raise maxResidentBatches"
                     pendingCursor += 1
+                    pendingIDs.remove(chunk.id)
                     continue
                 }
                 // The pool is merely full right now. Do NOT consume the chunk:
@@ -149,6 +190,7 @@ public final class StreamingAdapter {
                 break
             }
             pendingCursor += 1
+            pendingIDs.remove(chunk.id)
             let slots = cloud.addBatches(
                 positionsXYZLow: chunk.xyzLow,
                 positionsXYZMed: chunk.xyzMed,
@@ -161,6 +203,7 @@ public final class StreamingAdapter {
             slotsByChunk[chunk.id] = slots
             dirty = true
             uploaded += 1
+            uploadedPoints += chunk.totalPointCount
         }
         if pendingCursor == pendingAdds.count {
             pendingAdds.removeAll(keepingCapacity: true)
@@ -177,9 +220,14 @@ public final class StreamingAdapter {
     }
 
     /// Closes the underlying source. Idempotent on the source side.
-    public func close() { pendingAdds.removeAll(); pendingCursor = 0; source.close() }
+    public func close() {
+        pendingAdds.removeAll()
+        pendingIDs.removeAll()
+        pendingCursor = 0
+        source.close()
+    }
 
-    private static func toRasterBatch(_ s: StreamingRasterBatch) -> RasterBatch {
+    private static func toRasterBatch(_ s: StreamingRasterBatch, depth: Int?) -> RasterBatch {
         var b = RasterBatch(
             min: SIMD3<Float>(s.minX, s.minY, s.minZ),
             max: SIMD3<Float>(s.maxX, s.maxY, s.maxZ),
@@ -193,13 +241,15 @@ public final class StreamingAdapter {
         // cull kernel can bound its draw to a LOD threshold; dropping them
         // leaves `cum[7] == 0`, the "unbucketed" sentinel, which forces every
         // streamed chunk to a full-range draw and makes lodBias a no-op on
-        // streamed data. padding7/8 are copied too for layout fidelity.
+        // streamed data.
         b.padding3 = s.padding3
         b.padding4 = s.padding4
         b.padding5 = s.padding5
         b.padding6 = s.padding6
-        b.padding7 = s.padding7
-        b.padding8 = s.padding8
+        // A COPC node only holds the points that refine its ancestors, and the
+        // source keeps those ancestors resident (hierarchy residency), so the
+        // cull pass may count them towards this batch's density.
+        b.additiveLODDepth = depth
         return b
     }
 }
