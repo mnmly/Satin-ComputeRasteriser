@@ -13,7 +13,7 @@ Release and will mislead profiling).
 
 Streaming depends on a patched `lazperf` shipped in
 `copclib-1.2.0.xcframework` (the package pins
-[`SwiftPDAL` 1.7.1+](https://github.com/mnmly/SwiftPDAL/releases/tag/1.7.1)).
+[`SwiftPDAL` 1.32.0+](https://github.com/mnmly/SwiftPDAL/releases/tag/1.32.0)).
 No app-side action required; the optimization sits behind the existing
 `CxxCOPC` C bridge.
 
@@ -63,6 +63,22 @@ with Time Profiler on a **Release** binary, attach to a running app
 --time-limit 20s --output <name>.trace`), and reproduce the streaming
 scenario in steady state. The current top-of-trace (post-v0.2.0) is no
 longer decode — it's the per-frame compute pipeline.
+
+For end-to-end numbers on a real dataset without launching the app, run
+the env-gated bench (colon-separate several files to stream them as
+separate clouds; see the header of `LargeCloudRenderBenchTests.swift`
+for the knobs):
+
+```bash
+SATIN_CR_BENCH_COPC=/path/a.copc.laz[:/path/b.copc.laz] \
+  xcrun swift test -c release -Xswiftc -enable-testing --filter largeCloudRenderBench
+```
+
+It reports, per scripted camera pose, time to stream in, resident and
+drawn point counts, GPU time per frame, and the adapter's per-tick
+upload cost. GPU timings vary by ±2 ms between runs; compare medians
+across more than one run before believing a small change. Use
+`xcrun swift` — a swiftly toolchain on `PATH` may not match the SDK.
 
 If you want a node-size histogram of what the COPC reader is being
 asked for, set `SWIFTPDAL_NODE_HISTOGRAM=1` in the env before launching
