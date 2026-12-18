@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 public struct ComputeRasteriserAppView: View {
-    @ObservedObject private var appState: ComputeRasteriserAppState
+    private let appState: ComputeRasteriserAppState
     private let renderer: ComputeRasteriserAppRenderer
     @State private var isImporterPresented = false
     @State private var isCOPCImporterPresented = false
@@ -108,7 +108,7 @@ public struct ComputeRasteriserAppView: View {
             }
             #if canImport(SwiftPDAL)
             if appState.isStreaming {
-                Text("\(appState.streamingChunks) chunks · \(appState.streamingPoints) pts")
+                Text("\(appState.streamingChunks) chunks · \(appState.streamingPoints) pts · \(appState.streamingSettled ? "settled" : "streaming…")")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -133,7 +133,7 @@ private extension ComputeRasteriserAppState {
 }
 
 private struct SettingsSheet: View {
-    @ObservedObject var appState: ComputeRasteriserAppState
+    @Bindable var appState: ComputeRasteriserAppState
     let renderer: ComputeRasteriserAppRenderer
     @Environment(\.dismiss) private var dismiss
 
@@ -204,6 +204,20 @@ private struct SettingsSheet: View {
                         set: { renderer.setLODDither($0) }
                     ))
                     .disabled(!appState.enableCLOD)
+                    // 0 = off: every resident point that passes the LOD ramp
+                    // is drawn. Higher values are faster but average fewer
+                    // points per pixel, which shows as grain at low settings.
+                    sliderRow(
+                        title: "Density cap",
+                        value: Binding(
+                            get: { Double(appState.maxPointsPerPixel) },
+                            set: { renderer.setMaxPointsPerPixel(Float($0)) }
+                        ),
+                        range: 0 ... 128,
+                        step: 4,
+                        formatter: { $0 == 0 ? "Off" : "\(Int($0)) pts/px" }
+                    )
+                    .disabled(!appState.enableCLOD)
                 }
 
                 Section("Rendering") {
@@ -268,6 +282,21 @@ private struct SettingsSheet: View {
                             range: 256 ... 16384,
                             step: 256,
                             formatter: { "\(Int($0)) MB" }
+                        )
+                        // 0 = off: the budget is always filled. With a bound,
+                        // nodes that would project smaller than this are not
+                        // loaded, so wide views stream in faster and draw
+                        // fewer points; ~32 px is barely visible, higher is
+                        // grainier.
+                        sliderRow(
+                            title: "Detail bound",
+                            value: Binding(
+                                get: { Double(appState.streamingDetailBound) },
+                                set: { renderer.setStreamingDetailBound(Float($0)) }
+                            ),
+                            range: 0 ... 128,
+                            step: 8,
+                            formatter: { $0 == 0 ? "Off" : "\(Int($0)) px" }
                         )
                         Picker("Residency", selection: Binding(
                             get: { appState.streamingResidency },

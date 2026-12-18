@@ -1,5 +1,5 @@
-import Combine
 import Metal
+import Observation
 import Satin
 import SatinComputeRasteriser
 import simd
@@ -19,46 +19,63 @@ public enum StreamingResidencyChoice: String, CaseIterable, Hashable {
     case distance
 }
 
-public final class ComputeRasteriserAppState: ObservableObject {
-    @Published public var status: String = "Fixture"
-    @Published public var errorMessage: String?
-    @Published public var mode: ComputeRasteriserMode = .highQualityAverage
-    @Published public var pointSizeMode: PointSizeMode = .screenSpace
-    @Published public var minimumPointSize: Float = 1.0
-    @Published public var maximumPointSize: Float = 5.0
-    @Published public var pointSizeScale: Float = 5.0
-    @Published public var lodBias: Int = 0
-    @Published public var enableFrustumCulling: Bool = true
-    @Published public var colorizeChunks: Bool = false
-    @Published public var holeFillIterations: Int = 0
-    @Published public var enableCLOD: Bool = true
-    @Published public var enableLODDither: Bool = true
-    /// Streaming-mode telemetry. Updated by the StreamingAdapter each frame.
+@Observable
+public final class ComputeRasteriserAppState {
+    public var status: String = "Fixture"
+    public var errorMessage: String?
+    public var mode: ComputeRasteriserMode = .highQualityAverage
+    public var pointSizeMode: PointSizeMode = .screenSpace
+    public var minimumPointSize: Float = 1.0
+    public var maximumPointSize: Float = 5.0
+    public var pointSizeScale: Float = 5.0
+    public var lodBias: Int = 0
+    public var enableFrustumCulling: Bool = true
+    public var colorizeChunks: Bool = false
+    public var holeFillIterations: Int = 0
+    public var enableCLOD: Bool = true
+    public var enableLODDither: Bool = true
+    /// `ComputeRasteriserConfiguration.maxPointsPerPixel`; 0 = uncapped (the
+    /// full-fidelity default). Raising it trades averaging quality for speed.
+    public var maxPointsPerPixel: Float = 0
+    /// Streaming-mode telemetry. Updated from the streamed clouds each frame.
     /// Zero in non-streaming (PLY/fixture) mode.
-    @Published public var streamingChunks: Int = 0
-    @Published public var streamingPoints: Int = 0
-    /// Streaming budget in MB; the adapter passes this to the source's
-    /// residency decider to cap working-set bytes.
-    @Published public var streamingBudgetMB: Int = 1024
-    @Published public var isStreaming: Bool = false
-    @Published public var streamingResidency: StreamingResidencyChoice = .halo
+    public var streamingChunks: Int = 0
+    public var streamingPoints: Int = 0
+    /// Whether every stream has everything its budget allows for the current
+    /// view resident.
+    public var streamingSettled: Bool = false
+    /// Total streaming budget in MB, shared by every open cloud.
+    public var streamingBudgetMB: Int = 1024
+    public var isStreaming: Bool = false
+    public var streamingResidency: StreamingResidencyChoice = .halo
+    /// Residency error bound in pixels (`StreamingOptions.minimumChunkScreenSize`);
+    /// 0 = off, the full-fidelity default.
+    public var streamingDetailBound: Float = 0
 
     // Depth of field (weighted-blended-OIT translucent defocus + jitter spread).
     // The focus band is a FRACTION of the focal distance, so it auto-scales to
     // whatever cloud is loaded. See ComputeRasteriserConfiguration.tintAlphaIsCoverage.
-    @Published public var dofEnabled: Bool = false
-    @Published public var dofTranslucent: Bool = true   // see-through defocus (OIT)
-    @Published public var dofJitter: Bool = true         // scatter spread (displacement)
-    @Published public var dofAutoFocus: Bool = true      // focus on the cloud centre
-    @Published public var dofFocus: Float = 1.0          // manual focal distance (world units)
-    @Published public var dofBand: Float = 0.04          // sharp half-band (fraction of focal dist)
-    @Published public var dofFalloff: Float = 0.25       // ramp to full effect (fraction)
-    @Published public var dofScatter: Float = 0.05       // jitter spread (fraction)
-    @Published public var dofMaxDefocus: Float = 0.85    // transparency cap (1 = can vanish)
-    @Published public var dofFocusMax: Float = 10        // manual-focus slider upper bound
+    public var dofEnabled: Bool = false
+    public var dofTranslucent: Bool = true   // see-through defocus (OIT)
+    public var dofJitter: Bool = true         // scatter spread (displacement)
+    public var dofAutoFocus: Bool = true      // focus on the cloud centre
+    public var dofFocus: Float = 1.0          // manual focal distance (world units)
+    public var dofBand: Float = 0.04          // sharp half-band (fraction of focal dist)
+    public var dofFalloff: Float = 0.25       // ramp to full effect (fraction)
+    public var dofScatter: Float = 0.05       // jitter spread (fraction)
+    public var dofMaxDefocus: Float = 0.85    // transparency cap (1 = can vanish)
+    public var dofFocusMax: Float = 10        // manual-focus slider upper bound
 
     public init() {}
 }
+
+#if canImport(SwiftPDAL)
+private extension StreamingResidencyChoice {
+    var policy: SwiftPDAL.ResidencyPolicy {
+        self == .distance ? .distanceOnly : .frustumFirstThenHalo
+    }
+}
+#endif
 
 open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
     public lazy var renderer = RenderEncoder(context: defaultContext)
@@ -72,12 +89,15 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
     private var currentViewport: SIMD2<Float> = SIMD2(800, 600)
 
     #if canImport(SwiftPDAL)
-    // One StreamingAdapter / cloud per open COPC file. The rasteriser traverses
-    // and merges all clouds per frame, so concurrent streams "just work" — this
+    // One streamed cloud per open COPC file. The rasteriser traverses and
+    // merges all clouds per frame, so concurrent streams "just work" — this
     // exercises the merged multi-cloud dispatch path.
-    private var streamingAdapters: [StreamingAdapter] = []
-    private var streamingClouds: [ComputeRasteriserPointCloud] = []
+    private var streams: [StreamedPointCloud] = []
     private var lastCOPCURLs: [URL] = []
+    private var framesSinceBudgetSplit = 0
+    /// Demand only moves with the camera, so re-splitting the budget about
+    /// once a second is plenty.
+    private static let budgetSplitInterval = 60
     #endif
     public lazy var camera = PerspectiveCamera(
         context: defaultContext,
@@ -147,6 +167,7 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
         rasteriser.configuration.holeFillIterations = appState.holeFillIterations
         rasteriser.configuration.enableCLOD = appState.enableCLOD
         rasteriser.configuration.enableLODDither = appState.enableLODDither
+        rasteriser.configuration.maxPointsPerPixel = appState.maxPointsPerPixel
         camera.lookAt(target: .zero)
         cameraController = PerspectiveCameraController(camera: camera, view: metalView)
         cameraController?.defaultDistance = 2.4
@@ -167,20 +188,30 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
     open override func update() {
         cameraController?.update()
         #if canImport(SwiftPDAL)
-        if !streamingAdapters.isEmpty {
+        if !streams.isEmpty {
+            framesSinceBudgetSplit += 1
+            if streams.count > 1, framesSinceBudgetSplit >= Self.budgetSplitInterval {
+                framesSinceBudgetSplit = 0
+                StreamedPointCloud.distributeBudget(across: streams, totalSlots: totalBudgetSlots)
+            }
             var chunks = 0
             var points = 0
+            var settled = true
             var firstError: String?
-            for adapter in streamingAdapters {
-                adapter.update(camera: camera, viewport: currentViewport)
-                chunks += adapter.residentChunks
-                points += adapter.residentPoints
-                if firstError == nil { firstError = adapter.lastError }
+            for stream in streams {
+                stream.update(camera: camera, viewport: currentViewport)
+                chunks += stream.adapter.residentChunks
+                points += stream.adapter.residentPoints
+                settled = settled && stream.source.isResidencySettled
+                if firstError == nil { firstError = stream.adapter.lastError }
             }
-            DispatchQueue.main.async { [appState, chunks, points, firstError] in
-                appState.streamingChunks = chunks
-                appState.streamingPoints = points
-                if let firstError { appState.errorMessage = firstError }
+            DispatchQueue.main.async { [appState, chunks, points, settled, firstError] in
+                // Observation notifies on every write, so skip the ones that
+                // wouldn't change anything.
+                if appState.streamingChunks != chunks { appState.streamingChunks = chunks }
+                if appState.streamingPoints != points { appState.streamingPoints = points }
+                if appState.streamingSettled != settled { appState.streamingSettled = settled }
+                if let firstError, appState.errorMessage != firstError { appState.errorMessage = firstError }
             }
         }
         #endif
@@ -240,21 +271,19 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
         loadCOPC(urls: [url])
     }
 
-    /// Open one or more COPC LAZ files, each as its own streaming source /
-    /// cloud / adapter, all added to the scene. Replaces whatever set is
-    /// currently loaded (the previous streams and the PLY/fixture cloud are
-    /// torn down first). The `streamingBudgetMB` total is split equally across
-    /// the N sources so aggregate memory stays comparable to the single-file
-    /// case, and the camera frames to the first source's bounds.
+    /// Open one or more COPC LAZ files, each as its own streamed cloud, all
+    /// added to the scene. Replaces whatever set is currently loaded (the
+    /// previous streams and the PLY/fixture cloud are torn down first). The
+    /// `streamingBudgetMB` total is shared by the N sources — equally at
+    /// first, then by on-screen demand — and the camera frames to the first
+    /// source's bounds.
     public func loadCOPC(urls: [URL]) {
         guard !urls.isEmpty else { return }
         Task.detached { [weak self] in
             guard let self else { return }
-            // Tear down the existing set and split the budget on the main actor
-            // before any source opens, so installs only ever append.
-            let (perSourceBytes, residency) = await MainActor.run { () -> (Int, StreamingResidencyChoice) in
-                let totalBytes = max(64, self.appState.streamingBudgetMB) * 1024 * 1024
-                let perSourceBytes = max(1, totalBytes / urls.count)
+            // Tear down the existing set on the main actor before any source
+            // opens, so installs only ever append.
+            let (totalBytes, residency, detailBound) = await MainActor.run { () -> (Int, StreamingResidencyChoice, Float) in
                 self.lastCOPCURLs = urls
                 self.teardownStreamingSet()
                 self.appState.status = urls.count == 1
@@ -264,14 +293,15 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
                 self.appState.isStreaming = true
                 self.appState.streamingChunks = 0
                 self.appState.streamingPoints = 0
-                return (perSourceBytes, self.appState.streamingResidency)
+                self.appState.streamingSettled = false
+                return (self.totalBudgetBytes, self.appState.streamingResidency, self.appState.streamingDetailBound)
             }
             await withTaskGroup(of: Void.self) { group in
                 for url in urls {
                     group.addTask {
                         await self.openAndInstall(
-                            url: url, budgetBytes: perSourceBytes,
-                            residency: residency, cloudCount: urls.count
+                            url: url, totalBudgetBytes: totalBytes,
+                            residency: residency, detailBound: detailBound, cloudCount: urls.count
                         )
                     }
                 }
@@ -279,28 +309,19 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
         }
     }
 
-    private func openAndInstall(url: URL, budgetBytes: Int, residency: StreamingResidencyChoice, cloudCount: Int) async {
+    private func openAndInstall(url: URL, totalBudgetBytes: Int, residency: StreamingResidencyChoice, detailBound: Float, cloudCount: Int) async {
         let shouldStop = url.startAccessingSecurityScopedResource()
         defer {
             if shouldStop { url.stopAccessingSecurityScopedResource() }
         }
         do {
-            // 1.2.0: parallel decode via reader pool + faster ticks.
-            // decodeConcurrency = active core count; LAZ decompress is
-            // single-threaded per chunk so going past cores doesn't help.
-            let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
-            let policy: SwiftPDAL.ResidencyPolicy =
-                residency == .distance ? .distanceOnly : .frustumFirstThenHalo
-            let opts = StreamingOptions(
-                maxInFlightLoads: cores * 2,
-                decodeConcurrency: cores,
-                driverTickInterval: .milliseconds(16),
-                residencyPolicy: policy
+            let source = try await SwiftPDAL.CopcStreamingPointCloudSource.open(
+                url, options: StreamedPointCloud.recommendedOptions(
+                    residencyPolicy: residency.policy, minimumChunkScreenSize: detailBound
+                )
             )
-            let source = try await SwiftPDAL.CopcStreamingPointCloudSource.open(url, options: opts)
-            source.setBudget(budgetBytes)
             await MainActor.run {
-                self.installStreamingSource(source, url: url, budgetBytes: budgetBytes, cloudCount: cloudCount)
+                self.installStreamingSource(source, url: url, totalBudgetBytes: totalBudgetBytes, cloudCount: cloudCount)
             }
         } catch {
             // Also log to stdout — the HUD isn't visible when the app is
@@ -312,93 +333,93 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
         }
     }
 
-    public func setStreamingBudget(MB: Int) {
-        DispatchQueue.main.async { [appState] in appState.streamingBudgetMB = MB }
-        // The slider means "total across all clouds" — split equally.
-        let totalBytes = max(64, MB) * 1024 * 1024
-        let perSourceBytes = max(1, totalBytes / max(1, streamingAdapters.count))
-        for adapter in streamingAdapters { adapter.setBudget(bytes: perSourceBytes) }
+    private var totalBudgetBytes: Int { max(64, appState.streamingBudgetMB) * 1024 * 1024 }
+
+    /// The total budget in slots. Every source packs the same number of
+    /// points and bytes per slot, so the first one's figures serve for all.
+    private var totalBudgetSlots: Int {
+        guard let info = streams.first?.source.info else { return 0 }
+        return max(1, totalBudgetBytes / max(1, info.pointsPerBatch * info.bytesPerPoint))
     }
 
-    /// Switching residency policy requires re-opening the sources — the
-    /// driver reads the policy at construction. Re-opens the current set with
-    /// the new choice; ~100 ms hiccup while the hierarchy is rescanned.
-    public func setResidency(_ choice: StreamingResidencyChoice) {
-        DispatchQueue.main.async { [appState] in appState.streamingResidency = choice }
-        if !lastCOPCURLs.isEmpty {
+    public func setStreamingBudget(MB: Int) {
+        appState.streamingBudgetMB = MB
+        guard !streams.isEmpty else { return }
+        // Slot pools are allocated when a file opens and cannot grow, so a
+        // budget beyond what the open pools hold means reopening the set.
+        // Any one cloud may be handed the whole budget by the demand split.
+        let servable = streams.map(\.maxBudgetSlots).min() ?? 0
+        if totalBudgetSlots > servable, !lastCOPCURLs.isEmpty {
             loadCOPC(urls: lastCOPCURLs)
+        } else {
+            StreamedPointCloud.distributeBudget(across: streams, totalSlots: totalBudgetSlots)
         }
     }
 
-    /// Close every adapter, remove every streaming cloud (and the PLY/fixture
-    /// cloud on the first stream) from the rasteriser, and reset the arrays.
+    /// Switch the residency policy on the live sources; takes effect on their
+    /// next residency tick, with no reopen.
+    public func setResidency(_ choice: StreamingResidencyChoice) {
+        appState.streamingResidency = choice
+        for stream in streams { stream.source.setResidencyPolicy(choice.policy) }
+    }
+
+    /// Set the residency error bound on the live sources; 0 turns it off.
+    public func setStreamingDetailBound(_ pixels: Float) {
+        appState.streamingDetailBound = pixels
+        for stream in streams { stream.setMinimumChunkScreenSize(pixels) }
+    }
+
+    /// Close every stream, remove every streaming cloud (and the PLY/fixture
+    /// cloud on the first stream) from the rasteriser, and reset the set.
     /// `removePointCloud` is a no-op for a cloud that isn't a child, so the
     /// belt-and-suspenders fixture removal is safe on repeat calls.
     @MainActor
     private func teardownStreamingSet() {
-        for adapter in streamingAdapters { adapter.close() }
-        streamingAdapters.removeAll()
-        for cloud in streamingClouds { rasteriser.removePointCloud(cloud) }
-        streamingClouds.removeAll()
+        for stream in streams {
+            stream.close()
+            rasteriser.removePointCloud(stream.cloud)
+        }
+        streams.removeAll()
         rasteriser.removePointCloud(pointCloud)
     }
 
     @MainActor
-    private func installStreamingSource(_ source: SwiftPDAL.CopcStreamingPointCloudSource, url: URL, budgetBytes: Int, cloudCount: Int) {
+    private func installStreamingSource(_ source: SwiftPDAL.CopcStreamingPointCloudSource, url: URL, totalBudgetBytes: Int, cloudCount: Int) {
         // The set was already torn down in `loadCOPC(urls:)`; this only appends.
-        let isFirst = streamingClouds.isEmpty
+        let isFirst = streams.isEmpty
 
-        // Pool capacity: cap by budget so we don't oversubscribe VRAM. 17 B/point
-        // × pointsPerBatch is the per-slot byte cost. The source's residency
-        // decider counts a chunk's *exact* point bytes against the budget, but
-        // every chunk occupies whole slots (its last batch is partial), so a
-        // pool sized 1:1 to the budget exhausts before the source stops
-        // admitting and the adapter drops chunks ("slot pool full"). 2× slot
-        // headroom absorbs that granularity waste. The 65536-slot ceiling
-        // keeps the cull dispatch's per-frame threadgroup count bounded —
-        // every slot gets a threadgroup whether resident or not — and is
-        // divided across the set so N clouds cost what one did.
-        let pointsPerBatch = source.info.pointsPerBatch
-        let bytesPerSlot = pointsPerBatch * 17
-        let slotsByBudget = max(1, budgetBytes / max(1, bytesPerSlot))
-        let cap = ComputeRasteriserCapacity(
-            maxResidentBatches: min(slotsByBudget * 2, 65536 / max(1, cloudCount)),
-            pointsPerBatch: pointsPerBatch
-        )
-
-        // The source pre-shifts every chunk's positions by `info.originShift`
-        // so they're small FP32-safe values centered near origin. We deliberately
-        // do NOT bake originShift back into RasterFile.world — that would
-        // re-translate to absolute world coords (e.g. ~640K for Autzen's Oregon
-        // State Plane), and the subsequent `viewMatrix * world` would combine
-        // two huge translations and lose ~6 decimal digits of precision per
-        // axis. Render in shifted space; frame the camera there too.
-        let originShiftF = SIMD3<Float>(
-            Float(source.info.originShift.x),
-            Float(source.info.originShift.y),
-            Float(source.info.originShift.z)
-        )
-        let cloud = ComputeRasteriserPointCloud(
+        // Each cloud starts on an equal share of the budget but gets a pool
+        // big enough for the whole of it, so the demand-weighted split can
+        // later hand most of the budget to whichever cloud fills the view.
+        // Pool memory is only touched as chunks arrive.
+        let stream = StreamedPointCloud(
+            source: source,
             context: defaultContext,
-            capacity: cap,
-            label: "ComputeRasteriserPointCloud.Streaming"
+            budgetBytes: totalBudgetBytes / cloudCount,
+            capacityBytes: totalBudgetBytes,
+            maxSlots: StreamedPointCloud.defaultMaxSlots / cloudCount,
+            label: url.deletingPathExtension().lastPathComponent
         )
-        rasteriser.addPointCloud(cloud)
-        streamingClouds.append(cloud)
-
-        let adapter = StreamingAdapter(source: source, cloud: cloud)
-        streamingAdapters.append(adapter)
+        rasteriser.addPointCloud(stream.cloud)
+        streams.append(stream)
 
         // Frame to (and point DoF at) the first cloud of the set. Each dataset
         // is pre-shifted to near-origin, so the others overlap it — fine here.
         if isFirst {
-            pointCloud = cloud
-            let shiftedMin = source.info.bounds.min - originShiftF
-            let shiftedMax = source.info.bounds.max - originShiftF
-            frameCamera(toBoundsMin: shiftedMin, boundsMax: shiftedMax)
+            pointCloud = stream.cloud
+            let bounds = stream.shiftedBounds
+            frameCamera(toBoundsMin: bounds.min, boundsMax: bounds.max)
         }
     }
     #endif
+
+    /// Set the density cap; 0 turns it off (full fidelity).
+    public func setMaxPointsPerPixel(_ value: Float) {
+        rasteriser.configuration.maxPointsPerPixel = value
+        DispatchQueue.main.async { [appState] in
+            appState.maxPointsPerPixel = value
+        }
+    }
 
     public func setLODBias(_ bias: Int) {
         rasteriser.configuration.lodBias = bias
