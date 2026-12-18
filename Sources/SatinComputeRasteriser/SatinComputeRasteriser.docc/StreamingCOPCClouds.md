@@ -19,7 +19,70 @@ copc-lib. The `SatinComputeRasteriserStreaming` library target ships a
 small `StreamingAdapter` that wires the two together; the example app
 under `Examples/SatinComputeRasteriserApp/` drives it.
 
-## End-to-end shape
+## The short way
+
+`StreamedPointCloud` (in `SatinComputeRasteriserStreaming`) sizes the
+slot pool for a source, connects the two through a `StreamingAdapter`,
+and hands the source its budget in whole slots:
+
+```swift
+let source = try await CopcStreamingPointCloudSource.open(
+    url, options: StreamedPointCloud.recommendedOptions()
+)
+let stream = StreamedPointCloud(
+    source: source, context: ctx, budgetBytes: 1024 * 1024 * 1024
+)
+rasteriser.addPointCloud(stream.cloud)
+
+// each frame
+stream.update(camera: camera, viewport: viewportSize)
+```
+
+When several files are open at once, give each an equal share to start
+and call `StreamedPointCloud.distributeBudget(across:totalSlots:floorFraction:)`
+about once a second: it re-splits the total by how much each cloud's
+current view is asking for, so the cloud filling the screen isn't
+starved by one that is small or out of frame.
+
+## Loading only what the view can show
+
+By default the source fills its whole budget at every view, including
+nodes far finer than the screen can resolve. SwiftPDAL's
+`StreamingOptions.minimumChunkScreenSize` (set through
+`StreamedPointCloud.recommendedOptions(residencyPolicy:minimumChunkScreenSize:)`,
+or live with `setMinimumChunkScreenSize(_:)`) puts an error bound on
+residency: a node projecting smaller than that many pixels is not
+loaded at all. A COPC node holds roughly one point per 1/128 of its
+extent, so 128 stops refining at about one point per pixel and 32 at
+about a quarter-pixel spacing.
+
+It is off by default. On a 1.69-billion-point scan, a bound of 32 left
+close and mid views unchanged and made the whole-site view stream in
+about 7× faster with about a fifth of the GPU time, for slightly less
+sub-pixel averaging in that view; 64 roughly halved GPU time everywhere
+but was visibly grainier.
+
+## Rendering cost and the density cap
+
+GPU time follows the number of points drawn, not the number of clouds.
+A streamed cloud fills its budget with whatever the view can use, and
+the LOD ramp lets nearly all of it through — at a wide view that is
+hundreds of points per covered pixel, every one of them projected and
+depth-tested twice. That is the full-fidelity default.
+
+``ComputeRasteriserConfiguration/maxPointsPerPixel`` is the opt-in
+trade: the cull pass thins each batch (coarsest LOD levels first, the
+marginal level subsampled evenly) to that many splats per pixel of its
+projected footprint. Streamed batches are tagged with their octree
+depth (``RasterBatch/additiveLODDepth``), so a fine node is thinned by
+what its coarser ancestors already contribute and skipped once they
+saturate the cap. Fewer points per pixel means a noisier average, so
+low caps look grainy; batch footprints are estimated generously, so
+the cap bites later than its number suggests. Measure on your own data
+— `LargeCloudRenderBenchTests` reports GPU time per pose and can dump
+frames for comparison.
+
+## What the adapter does, spelled out
 
 ```swift
 // 1. Open the source
