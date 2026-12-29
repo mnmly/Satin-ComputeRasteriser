@@ -52,9 +52,9 @@ public final class ComputeRasteriserAppState {
     /// 0 = off, the full-fidelity default.
     public var streamingDetailBound: Float = 0
     /// Run the decode workers at user-initiated priority instead of utility.
-    /// Views stream in much faster, but decoding then competes with the
-    /// render loop for the fastest cores; off by default.
-    public var streamingFastDecode: Bool = false
+    /// Views stream in much faster; turn it off if decoding competes with
+    /// the render loop for the fastest cores.
+    public var streamingFastDecode: Bool = true
 
     // Depth of field (weighted-blended-OIT translucent defocus + jitter spread).
     // The focus band is a FRACTION of the focal distance, so it auto-scales to
@@ -371,7 +371,7 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
     public func setStreamingFastDecode(_ enabled: Bool) {
         appState.streamingFastDecode = enabled
         for stream in streams {
-            stream.source.setDecodeWorkerPriority(enabled ? .userInitiated : .utility)
+            stream.setDecodePriority(enabled ? .userInitiated : .utility)
         }
     }
 
@@ -410,13 +410,11 @@ open class ComputeRasteriserAppRenderer: ViewRenderer, @unchecked Sendable {
             budgetBytes: totalBudgetBytes / cloudCount,
             capacityBytes: totalBudgetBytes,
             maxSlots: StreamedPointCloud.defaultMaxSlots / cloudCount,
-            label: url.deletingPathExtension().lastPathComponent
+            label: url.deletingPathExtension().lastPathComponent,
+            decodePriority: appState.streamingFastDecode ? .userInitiated : .utility
         )
         rasteriser.addPointCloud(stream.cloud)
         streams.append(stream)
-        if appState.streamingFastDecode {
-            source.setDecodeWorkerPriority(.userInitiated)
-        }
 
         // Frame to (and point DoF at) the first cloud of the set. Each dataset
         // is pre-shifted to near-origin, so the others overlap it — fine here.

@@ -80,15 +80,19 @@ public final class StreamedPointCloud {
     ///   - maxSlots: Ceiling on the slot pool; divide
     ///     ``defaultMaxSlots`` across clouds when opening several.
     ///   - label: Label for the cloud and its Metal buffers.
+    ///   - decodePriority: Priority of the source's decode workers; see
+    ///     ``setDecodePriority(_:)``.
     public init(
         source: any StreamingPointCloudSource,
         context: Context,
         budgetBytes: Int,
         capacityBytes: Int? = nil,
         maxSlots: Int = StreamedPointCloud.defaultMaxSlots,
-        label: String = "ComputeRasteriserPointCloud.Streaming"
+        label: String = "ComputeRasteriserPointCloud.Streaming",
+        decodePriority: TaskPriority = .userInitiated
     ) {
         self.source = source
+        source.setDecodeWorkerPriority(decodePriority)
         let largestBudget = Self.slots(forBytes: max(budgetBytes, capacityBytes ?? budgetBytes), source: source)
         let poolSlots = min(Int((Double(largestBudget) * Self.poolHeadroom).rounded(.up)), max(1, maxSlots))
         maxBudgetSlots = max(1, Int(Double(poolSlots) / Self.poolHeadroom))
@@ -137,6 +141,18 @@ public final class StreamedPointCloud {
     /// - Parameter pixels: Smallest on-screen node size still worth loading.
     public func setMinimumChunkScreenSize(_ pixels: Float) {
         source.setMinimumChunkScreenSize(pixels)
+    }
+
+    /// Change the priority of the live source's decode workers.
+    ///
+    /// SwiftPDAL starts them at `.utility`, which keeps them off the fastest
+    /// cores; a view then takes about twice as long to stream in. This type
+    /// defaults to `.userInitiated` because the adapter bounds its per-frame
+    /// work whatever the decode rate. Pass `.utility` if decoding visibly
+    /// competes with the render loop, e.g. on a machine with few cores.
+    /// - Parameter priority: New priority for the decode workers.
+    public func setDecodePriority(_ priority: TaskPriority) {
+        source.setDecodeWorkerPriority(priority)
     }
 
     /// Split a total slot budget across several clouds in proportion to how

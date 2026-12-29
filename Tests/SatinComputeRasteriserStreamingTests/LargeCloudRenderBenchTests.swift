@@ -29,9 +29,9 @@ import SwiftPDAL
 //                              split instead of re-splitting by demand
 //   SATIN_CR_BENCH_MIN_NODE_PX StreamingOptions.minimumChunkScreenSize, the
 //                              residency error bound (default 0 = off)
-//   SATIN_CR_BENCH_DECODE_QOS  "medium" or "high" to run the decode workers
-//                              at default or user-initiated QoS instead of
-//                              utility
+//   SATIN_CR_BENCH_DECODE_QOS  "utility" or "medium" to run the decode workers
+//                              below StreamedPointCloud's user-initiated
+//                              default ("high" names the default)
 //   SATIN_CR_BENCH_DECODE_WORKERS  number of decode workers (default: one per
 //                              core, from recommendedOptions)
 //   SATIN_CR_BENCH_DUMP_DIR    write one PNG per pose here (for eyeballing
@@ -269,15 +269,13 @@ private func milliseconds(_ duration: Duration) -> Double {
             label: url.deletingPathExtension().lastPathComponent
         ))
     }
-    // Decode workers default to utility QoS, which keeps them off the fastest
-    // cores so they never compete with a live render loop.
     let decodePriority: TaskPriority? = switch env["SATIN_CR_BENCH_DECODE_QOS"] {
-    case "high": .userInitiated
+    case "utility": .utility
     case "medium": .medium
     default: nil
     }
     if let decodePriority {
-        for stream in streams { stream.source.setDecodeWorkerPriority(decodePriority) }
+        for stream in streams { stream.setDecodePriority(decodePriority) }
     }
     let openMS = milliseconds(ContinuousClock.now - openClock)
     // Same sharing the example app does: an equal split to start, then
