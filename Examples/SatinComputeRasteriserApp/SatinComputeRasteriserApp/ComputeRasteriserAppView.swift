@@ -306,6 +306,14 @@ private struct SettingsSheet: View {
                             Text("Distance").tag(StreamingResidencyChoice.distance)
                         }
                         .pickerStyle(.segmented)
+                        // Off: decoding stays at utility priority and leaves
+                        // the fastest cores to rendering. On: views fill in
+                        // much sooner, at the risk of dropped frames while
+                        // they do.
+                        Toggle("Fast decode", isOn: Binding(
+                            get: { appState.streamingFastDecode },
+                            set: { renderer.setStreamingFastDecode($0) }
+                        ))
                     }
                 }
                 #endif
