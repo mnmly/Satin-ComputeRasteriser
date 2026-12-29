@@ -134,3 +134,56 @@ private let viewport = SIMD2<Float>(640, 480)
     adapter.update(camera: camera, viewport: viewport)
     #expect(source.submits == 2)
 }
+
+// The adapter must not take more from the source than it can upload soon:
+// what it leaves behind stays visible to the source's own back-pressure.
+@Test func backlogBeyondAFewTicksIsLeftWithTheSource() throws {
+    let (source, _, adapter, camera) = try makeAdapter(slots: 64)
+    func delta(_ range: Range<Int>) -> StreamingUpdate {
+        StreamingUpdate(added: range.map { chunk(ChunkID(depth: 3, x: $0, y: 0, z: 0)) }, removed: [])
+    }
+    // 8 points per chunk, one chunk uploaded per tick, so at most 32 points
+    // (four ticks' worth) may wait in the adapter.
+    adapter.maxPointUploadsPerTick = 8
+    source.queued = [delta(0 ..< 10), delta(10 ..< 12)]
+
+    adapter.update(camera: camera, viewport: viewport)
+    #expect(source.queued.count == 1, "the first delta is taken")
+    #expect(adapter.pendingUploadCount == 9)
+
+    // 72 points wait, so the second delta stays with the source until the
+    // backlog is back under 32 points: five more uploads.
+    for _ in 0 ..< 5 {
+        adapter.update(camera: camera, viewport: viewport)
+        #expect(source.queued.count == 1)
+    }
+    #expect(adapter.pendingUploadCount == 4)
+    adapter.update(camera: camera, viewport: viewport)
+    #expect(source.queued.count == 1)
+    #expect(adapter.pendingUploadCount == 3)
+    adapter.update(camera: camera, viewport: viewport)
+    #expect(source.queued.isEmpty, "with fewer than 32 points waiting the adapter polls again")
+}
+
+// A full pool drains only through evictions, which arrive in the next delta,
+// so a large backlog must not stop the adapter polling for them.
+@Test func fullPoolStillPollsForEvictions() throws {
+    let (source, _, adapter, camera) = try makeAdapter(slots: 2)
+    let ids = (0 ..< 12).map { ChunkID(depth: 3, x: $0, y: 0, z: 0) }
+    adapter.maxPointUploadsPerTick = 8
+    source.queued = [
+        StreamingUpdate(added: ids.map { chunk($0) }, removed: []),
+        StreamingUpdate(added: [], removed: [ids[0], ids[1]]),
+    ]
+    adapter.update(camera: camera, viewport: viewport)
+    adapter.update(camera: camera, viewport: viewport)
+    #expect(adapter.residentChunks == 2)
+    adapter.update(camera: camera, viewport: viewport)   // pool full: nothing uploads
+    #expect(adapter.pendingUploadCount == 10)
+
+    adapter.update(camera: camera, viewport: viewport)   // takes the evictions and refills
+    #expect(source.queued.isEmpty)
+    adapter.update(camera: camera, viewport: viewport)
+    #expect(adapter.residentChunks == 2)
+    #expect(adapter.pendingUploadCount == 8)
+}

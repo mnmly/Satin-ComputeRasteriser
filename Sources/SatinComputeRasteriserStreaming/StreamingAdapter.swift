@@ -27,6 +27,18 @@ public final class StreamingAdapter {
     private var pendingCursor: Int = 0
     /// IDs of the unconsumed entries in ``pendingAdds``.
     private var pendingIDs: Set<ChunkID> = []
+    /// Points in the unconsumed entries of ``pendingAdds``.
+    private var pendingPoints = 0
+    /// Whether the last tick could not upload because the slot pool was full.
+    private var uploadsBlockedByPool = false
+    /// Once this many points are waiting for upload, the adapter stops taking
+    /// more from the source. What it leaves behind stays in the source's own
+    /// queue, where the source can see it and hold back decoding, and where a
+    /// chunk evicted before its turn is dropped off the render thread.
+    /// Draining everything every tick instead hid the backlog from the
+    /// source: with decoding faster than uploading, thousands of chunks piled
+    /// up here and were freed on the render thread when the camera moved.
+    private var pendingPointLimit: Int { maxPointUploadsPerTick * 4 }
     /// The view most recently handed to the source. Every `submit` drops the
     /// source's settled flag until its driver next ticks, so resubmitting an
     /// unchanged view each frame would make
@@ -115,7 +127,9 @@ public final class StreamingAdapter {
             lastSubmittedView = view
         }
 
-        let delta = source.pollLatest()
+        // A full pool only drains through the evictions in the next delta, so
+        // keep polling then however much is waiting.
+        let delta = pendingPoints < pendingPointLimit || uploadsBlockedByPool ? source.pollLatest() : nil
         guard delta != nil || pendingCursor < pendingAdds.count else { return }
 
         // Evictions first so freed slots are available for the new chunks.
@@ -141,6 +155,7 @@ public final class StreamingAdapter {
                 let removedIDs = Set(delta.removed)
                 pendingAdds.removeAll { removedIDs.contains($0.id) }
                 pendingIDs.subtract(removedIDs)
+                pendingPoints = pendingAdds.reduce(0) { $0 + $1.totalPointCount }
             }
             if !slotsToFree.isEmpty {
                 cloud.removeBatches(slots: slotsToFree, commit: false)
@@ -151,7 +166,10 @@ public final class StreamingAdapter {
             // overwrite the chunk's slot record and strand the slots it
             // already holds — a leak that only ends when the pool is full.
             for chunk in delta.added where slotsByChunk[chunk.id] == nil {
-                if pendingIDs.insert(chunk.id).inserted { pendingAdds.append(chunk) }
+                if pendingIDs.insert(chunk.id).inserted {
+                    pendingAdds.append(chunk)
+                    pendingPoints += chunk.totalPointCount
+                }
             }
         }
 
@@ -161,6 +179,7 @@ public final class StreamingAdapter {
         // chunks at once.
         var uploaded = 0
         var uploadedPoints = 0
+        uploadsBlockedByPool = false
         while uploaded < maxChunkUploadsPerTick, pendingCursor < pendingAdds.count,
               uploaded == 0 || uploadedPoints < maxPointUploadsPerTick {
             let chunk = pendingAdds[pendingCursor]
@@ -180,6 +199,7 @@ public final class StreamingAdapter {
                     lastError = "chunk needs \(batches.count) slots but pool capacity is \(cloud.batchCount); raise maxResidentBatches"
                     pendingCursor += 1
                     pendingIDs.remove(chunk.id)
+                    pendingPoints -= chunk.totalPointCount
                     continue
                 }
                 // The pool is merely full right now. Do NOT consume the chunk:
@@ -195,6 +215,7 @@ public final class StreamingAdapter {
                 // Slots freed this tick may still be read by a frame in flight
                 // and come back within a frame or two; waiting for them is
                 // normal and not worth reporting.
+                uploadsBlockedByPool = true
                 if cloud.freeSlotCount + cloud.reclaimingSlotCount < batches.count {
                     lastError = "slot pool full (capacity \(cloud.batchCount)); raise budget or maxResidentBatches"
                 }
@@ -202,6 +223,7 @@ public final class StreamingAdapter {
             }
             pendingCursor += 1
             pendingIDs.remove(chunk.id)
+            pendingPoints -= chunk.totalPointCount
             let slots = cloud.addBatches(
                 positionsXYZLow: chunk.xyzLow,
                 positionsXYZMed: chunk.xyzMed,
@@ -235,6 +257,7 @@ public final class StreamingAdapter {
         pendingAdds.removeAll()
         pendingIDs.removeAll()
         pendingCursor = 0
+        pendingPoints = 0
         source.close()
     }
 
