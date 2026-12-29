@@ -12,24 +12,50 @@ struct NearestPointCPUReferenceResult: Sendable {
     }
 }
 
+/// Per-pixel colour sums of the high-quality-average mode: every point within
+/// the depth tolerance of its pixel's front-most point contributes its colour.
+struct HighQualityAverageCPUReferenceResult: Sendable {
+    var sums: [SIMD3<UInt32>]
+    var counts: [UInt32]
+}
+
+/// One point of a ``PackedPointCloud`` as the draw passes see it for a given
+/// camera: the pixel it lands on and its depth.
+struct CPUReferenceProjectedPoint: Sendable {
+    var pointIndex: UInt32
+    /// Row-major index into the frame, row 0 at the top.
+    var pixelIndex: Int
+    /// Continuous pixel position before truncation, y up.
+    var pixelPosition: SIMD2<Float>
+    var ndcZ: Float
+    var depth: UInt32
+}
+
+/// CPU model of the rasteriser's point passes for one-pixel points with LOD
+/// off, used as the reference the GPU output is tested against.
 enum NearestPointCPUReference {
-    static func render(
+    /// Every point of `packed` that lands inside the frame, projected the way
+    /// the rasteriser does: `projectionMatrix · viewMatrix · modelMatrix ·
+    /// file.world`, mirroring `ComputeRasteriserPointCloud.updateFiles`.
+    static func projectedPoints(
         packed: PackedPointCloud,
         width: Int,
         height: Int,
         viewMatrix: simd_float4x4 = matrix_identity_float4x4,
         projectionMatrix: simd_float4x4 = matrix_identity_float4x4,
+        modelMatrix: simd_float4x4 = matrix_identity_float4x4,
         enableFrustumCulling: Bool = false
-    ) -> NearestPointCPUReferenceResult {
-        let pixelCount = max(width, 0) * max(height, 0)
-        var depths = Array(repeating: UInt32(0), count: pixelCount)
-        var indices = Array(repeating: UInt32.max, count: pixelCount)
-        guard width > 0, height > 0 else {
-            return NearestPointCPUReferenceResult(depths: depths, indices: indices)
-        }
+    ) -> [CPUReferenceProjectedPoint] {
+        guard width > 0, height > 0 else { return [] }
+        var projected: [CPUReferenceProjectedPoint] = []
+        let viewProjection = simd_mul(projectionMatrix, viewMatrix)
 
         for batch in packed.batches {
-            let file = packed.files[Int(batch.fileIndex)]
+            var file = packed.files[Int(batch.fileIndex)]
+            file.world = simd_mul(modelMatrix, file.world)
+            file.transform = simd_mul(viewProjection, file.world)
+            file.transformFrustum = file.transform
+
             let batchMin = SIMD3<Float>(batch.minX, batch.minY, batch.minZ)
             let batchMax = SIMD3<Float>(batch.maxX, batch.maxY, batch.maxZ)
             if enableFrustumCulling, !intersectsFrustum(file.transformFrustum, batchMin: batchMin, batchMax: batchMax) {
@@ -57,34 +83,103 @@ enum NearestPointCPUReference {
                     continue
                 }
 
-                var pixelCoord = SIMD2<Int32>(
-                    Int32((ndc.x * 0.5 + 0.5) * Float(width)),
-                    Int32((ndc.y * 0.5 + 0.5) * Float(height))
+                let pixelPosition = SIMD2<Float>(
+                    (ndc.x * 0.5 + 0.5) * Float(width),
+                    (ndc.y * 0.5 + 0.5) * Float(height)
                 )
+                let pixelCoord = SIMD2<Int32>(Int32(pixelPosition.x), Int32(pixelPosition.y))
                 if pixelCoord.x < 0 || pixelCoord.x >= width || pixelCoord.y < 0 || pixelCoord.y >= height {
                     continue
                 }
-                pixelCoord.y = Int32(height) - 1 - pixelCoord.y
 
-                let pixelIndex = Int(pixelCoord.y) * width + Int(pixelCoord.x)
-                let depth = depthToUIntReverseZ(ndc.z)
-                if depth > depths[pixelIndex] {
-                    depths[pixelIndex] = depth
-                    indices[pixelIndex] = UInt32(pointIndex)
-                } else if depth == depths[pixelIndex] {
-                    indices[pixelIndex] = min(indices[pixelIndex], UInt32(pointIndex))
-                }
+                projected.append(CPUReferenceProjectedPoint(
+                    pointIndex: UInt32(pointIndex),
+                    pixelIndex: (height - 1 - Int(pixelCoord.y)) * width + Int(pixelCoord.x),
+                    pixelPosition: pixelPosition,
+                    ndcZ: ndc.z,
+                    depth: depthToUIntReverseZ(ndc.z)
+                ))
+            }
+        }
+        return projected
+    }
+
+    /// The `.nearestPoint` mode: per pixel, the front-most point's depth and
+    /// index, the lowest index winning a depth tie.
+    static func render(
+        packed: PackedPointCloud,
+        width: Int,
+        height: Int,
+        viewMatrix: simd_float4x4 = matrix_identity_float4x4,
+        projectionMatrix: simd_float4x4 = matrix_identity_float4x4,
+        modelMatrix: simd_float4x4 = matrix_identity_float4x4,
+        enableFrustumCulling: Bool = false
+    ) -> NearestPointCPUReferenceResult {
+        let pixelCount = max(width, 0) * max(height, 0)
+        var depths = Array(repeating: UInt32(0), count: pixelCount)
+        var indices = Array(repeating: UInt32.max, count: pixelCount)
+
+        let projected = projectedPoints(
+            packed: packed, width: width, height: height,
+            viewMatrix: viewMatrix, projectionMatrix: projectionMatrix,
+            modelMatrix: modelMatrix, enableFrustumCulling: enableFrustumCulling
+        )
+        for point in projected {
+            if point.depth > depths[point.pixelIndex] {
+                depths[point.pixelIndex] = point.depth
+                indices[point.pixelIndex] = point.pointIndex
+            } else if point.depth == depths[point.pixelIndex] {
+                indices[point.pixelIndex] = min(indices[point.pixelIndex], point.pointIndex)
             }
         }
 
         return NearestPointCPUReferenceResult(depths: depths, indices: indices)
     }
 
+    /// The `.highQualityAverage` mode: the depth pass keeps each pixel's
+    /// front-most depth, then the colour pass sums every point whose depth is
+    /// within `depthTolerance` of it.
+    static func renderHighQualityAverage(
+        packed: PackedPointCloud,
+        width: Int,
+        height: Int,
+        depthTolerance: Float,
+        viewMatrix: simd_float4x4 = matrix_identity_float4x4,
+        projectionMatrix: simd_float4x4 = matrix_identity_float4x4,
+        modelMatrix: simd_float4x4 = matrix_identity_float4x4,
+        enableFrustumCulling: Bool = false
+    ) -> HighQualityAverageCPUReferenceResult {
+        let pixelCount = max(width, 0) * max(height, 0)
+        var depths = Array(repeating: UInt32(0), count: pixelCount)
+        var sums = Array(repeating: SIMD3<UInt32>.zero, count: pixelCount)
+        var counts = Array(repeating: UInt32(0), count: pixelCount)
+
+        let projected = projectedPoints(
+            packed: packed, width: width, height: height,
+            viewMatrix: viewMatrix, projectionMatrix: projectionMatrix,
+            modelMatrix: modelMatrix, enableFrustumCulling: enableFrustumCulling
+        )
+        for point in projected {
+            depths[point.pixelIndex] = max(depths[point.pixelIndex], point.depth)
+        }
+        for point in projected {
+            let closest = depths[point.pixelIndex]
+            if closest == 0 { continue }
+            let closestDepth = Float(closest) / Float(UInt32.max - 1)
+            if point.ndcZ < closestDepth * (1.0 - depthTolerance) { continue }
+            let color = packed.colors[Int(point.pointIndex)]
+            sums[point.pixelIndex] &+= SIMD3<UInt32>(color & 0xff, (color >> 8) & 0xff, (color >> 16) & 0xff)
+            counts[point.pixelIndex] += 1
+        }
+
+        return HighQualityAverageCPUReferenceResult(sums: sums, counts: counts)
+    }
+
     private static func depthToUIntReverseZ(_ ndcZ: Float) -> UInt32 {
         UInt32(min(max(ndcZ, 0.0), 1.0) * Float(UInt32.max - 1))
     }
 
-    private static func decodePoint(pointIndex: Int, batch: RasterBatch, packed: PackedPointCloud, level: Int) -> SIMD3<Float> {
+    static func decodePoint(pointIndex: Int, batch: RasterBatch, packed: PackedPointCloud, level: Int) -> SIMD3<Float> {
         let batchMin = SIMD3<Float>(batch.minX, batch.minY, batch.minZ)
         let batchMax = SIMD3<Float>(batch.maxX, batch.maxY, batch.maxZ)
         let batchSize = max(batchMax - batchMin, SIMD3<Float>(repeating: 0.000001))
@@ -119,7 +214,7 @@ enum NearestPointCPUReference {
         (encoded >> shift) & computeRasteriserMask10Bit
     }
 
-    private static func precisionLevel(
+    static func precisionLevel(
         batch: RasterBatch,
         file: RasterFile,
         viewMatrix: simd_float4x4,

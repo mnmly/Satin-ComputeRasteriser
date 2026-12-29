@@ -612,36 +612,14 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
         let pyFromBottom = Int((ndc.y * 0.5 + 0.5) * Float(height))
         let py = min(max(height - 1 - pyFromBottom, 0), height - 1)
 
-        // The pick runs outside the live update/encode cycle, so it sets up
-        // the passes it uses itself.
-        configureCull(camera: camera)
-        configurePointPasses([nearestDepthProcessor, nearestIndexProcessor], camera: camera)
-        cloud.updateFiles(viewProjection: camera.projectionMatrix * camera.viewMatrix, modelMatrix: cloud.worldMatrix)
-
         // Point clouds are sparse: the exact cursor pixel often has no rendered
         // point even when you click "on" the cloud. So read back a band of rows
         // around the cursor and return the nearest hit within `searchRadius` px.
-        let stride = MemoryLayout<UInt32>.stride
         let r = max(0, searchRadius)
         let rowStart = max(0, py - r)
         let rowEnd = min(height - 1, py + r)
         let rowCount = rowEnd - rowStart + 1
-        let bandLength = rowCount * width * stride
-
-        guard let commandBuffer = context.commandQueue.makeCommandBuffer() else { return nil }
-        commandBuffer.label = "\(label).Pick"
-        guard encodeNearestIndexPass(commandBuffer, cloud: cloud),
-              let nearestIndexBuffer,
-              let staging = context.device.makeBuffer(length: bandLength, options: .storageModeShared),
-              let blit = commandBuffer.makeBlitCommandEncoder()
-        else { return nil }
-
-        blit.label = "\(label).PickReadback"
-        blit.copy(from: nearestIndexBuffer, sourceOffset: rowStart * width * stride,
-                  to: staging, destinationOffset: 0, size: bandLength)
-        blit.endEncoding()
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
+        guard let staging = readNearestIndices(rows: rowStart ... rowEnd, in: cloud, camera: camera) else { return nil }
 
         // Nearest non-sentinel pixel to the cursor within the circular window.
         let buf = staging.contents().bindMemory(to: UInt32.self, capacity: rowCount * width)
@@ -660,6 +638,45 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
             }
         }
         return best
+    }
+
+    /// Runs the nearest-point pass for `cloud` on its own command buffer, waits,
+    /// and returns the per-pixel winning point indices for `rows` (row 0 at the
+    /// top of the viewport, `UInt32.max` where no point landed) in a shared
+    /// buffer of `rows.count * width` values.
+    func readNearestIndices(
+        rows: ClosedRange<Int>,
+        in cloud: ComputeRasteriserPointCloud,
+        camera: Camera
+    ) -> MTLBuffer? {
+        let width = Int(viewport.z)
+        let height = Int(viewport.w)
+        guard width > 0, rows.lowerBound >= 0, rows.upperBound < height else { return nil }
+
+        // This runs outside the live update/encode cycle, so it sets up the
+        // passes it uses itself.
+        configureCull(camera: camera)
+        configurePointPasses([nearestDepthProcessor, nearestIndexProcessor], camera: camera)
+        cloud.updateFiles(viewProjection: camera.projectionMatrix * camera.viewMatrix, modelMatrix: cloud.worldMatrix)
+
+        let stride = MemoryLayout<UInt32>.stride
+        let length = rows.count * width * stride
+
+        guard let commandBuffer = context.commandQueue.makeCommandBuffer() else { return nil }
+        commandBuffer.label = "\(label).Pick"
+        guard encodeNearestIndexPass(commandBuffer, cloud: cloud),
+              let nearestIndexBuffer,
+              let staging = context.device.makeBuffer(length: length, options: .storageModeShared),
+              let blit = commandBuffer.makeBlitCommandEncoder()
+        else { return nil }
+
+        blit.label = "\(label).PickReadback"
+        blit.copy(from: nearestIndexBuffer, sourceOffset: rows.lowerBound * width * stride,
+                  to: staging, destinationOffset: 0, size: length)
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        return staging
     }
 
     public func draw(renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) {
