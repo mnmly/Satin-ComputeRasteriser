@@ -133,6 +133,7 @@ public final class DisplacementPass {
               let info = infoBuffer
         else { return }
 
+        target.willBeRead(by: commandBuffer)
         // Lazily allocate the displacement buffer + flip the rasteriser flag.
         if target.displacementBuffer == nil {
             target.displacementBuffer = target.makeDisplacementBuffer(

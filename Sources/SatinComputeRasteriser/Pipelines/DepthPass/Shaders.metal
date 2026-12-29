@@ -2,8 +2,9 @@
 
 // ⚠️ No inline `//` comments INSIDE this struct — Satin's uniform parser drops
 // the field after a comment (set() silently no-ops). Document fields above it.
-// `tintAlphaIsCoverage` (with `applyTint`): translucent-defocus mode — defocused
-// points skip the depth write (see depthPassUpdate) so they don't occlude.
+// `applyTint`: points whose tint alpha is negative are discarded (see
+// depthPassUpdate). `tintAlphaIsCoverage` is the translucent-defocus flag; the
+// depth pass treats both tint modes alike.
 struct DepthPassUniforms {
     int2 screenSize;
     float4x4 viewMatrix;
@@ -57,12 +58,13 @@ kernel void depthPassUpdate(
         if (dither >= lodThreshold - pointLevel + 0.5) {
             continue;
         }
-        // Translucent defocus: drop only the discard sentinel here. All other
-        // points still write depth (used solely as the nearest cloud surface for
-        // the scene composite). The colour pass does NOT depth-test in coverage
-        // mode — it weighted-blends every point (order-independent), so there's no
-        // hard occlusion edge at the focus boundary.
-        if (uniforms.applyTint != 0 && uniforms.tintAlphaIsCoverage != 0) {
+        // Discard sentinel: a negative tint alpha removes the point, so it must
+        // not claim depth either, or it would hide the points behind it while
+        // drawing nothing itself. Every other point writes depth, in translucent
+        // defocus too: there the colour pass does not depth-test (it
+        // weighted-blends every point), and depth only serves as the nearest
+        // cloud surface for the scene composite.
+        if (uniforms.applyTint != 0) {
             if (tints[pointIndex].a < 0.0) { continue; }
         }
         float3 point = decodePoint(pointIndex, batch, xyzLow, xyzMed, xyzHigh, level);

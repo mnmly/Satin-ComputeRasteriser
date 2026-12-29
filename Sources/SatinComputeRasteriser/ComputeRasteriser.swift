@@ -271,6 +271,7 @@ public final class ComputeRasteriser: Object, @unchecked Sendable {
 
         // One scene-graph walk per encode; every consumer below shares it.
         let clouds = visiblePointClouds
+        for cloud in clouds { cloud.willBeRead(by: commandBuffer) }
 
         switch configuration.mode {
         case .highQualityAverage:

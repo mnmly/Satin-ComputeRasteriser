@@ -72,8 +72,8 @@ open class DepthPassProcessor: BaseComputeRasteriserProcessor {
     /// Must be set (to either a real buffer or `xyzLowBuffer` as a stand-in)
     /// for Metal validation even when `applyDisplacement` is false.
     public var displacementBuffer: MTLBuffer? { didSet { set(displacementBuffer, index: .Custom8) } }
-    /// Per-point `float4` tint, indexed by pack-order `pointIndex`. Only read when
-    /// ``tintAlphaIsCoverage`` is on (for the depth-skip). Bound at Custom10 — the
+    /// Per-point `float4` tint, indexed by pack-order `pointIndex`. Read when
+    /// ``applyTint`` is on, to skip discarded points. Bound at Custom10 — the
     /// same index the colour pass uses — so ``ColorPassProcessor`` inherits it.
     /// Must be bound (real buffer or stand-in) for Metal validation.
     public var tintBuffer: MTLBuffer? { didSet { set(tintBuffer, index: .Custom10) } }

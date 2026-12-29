@@ -2,6 +2,7 @@ import Foundation
 import Metal
 import Satin
 import simd
+import Synchronization
 
 /// Sizing for a ``ComputeRasteriserPointCloud``'s slot pool.
 ///
@@ -37,6 +38,52 @@ public struct ComputeRasteriserCapacity: Hashable, Sendable {
 
     /// Total point capacity of the pool (`maxResidentBatches × pointsPerBatch`).
     public var maxResidentPoints: Int { maxResidentBatches * pointsPerBatch }
+}
+
+/// What Metal's completion handlers report back about a cloud. Those handlers
+/// run on a thread of Metal's choosing, so this is the only cloud state they
+/// touch; the cloud reads it from the render thread.
+final class CloudCompletionState: Sendable {
+    private struct State {
+        var framesInFlight: [UInt64] = []
+        var completedPack: (generation: Int, numBatches: Int)?
+    }
+
+    /// A command buffer that is encoded but never committed never completes.
+    /// Only this many of the newest frames are tracked, so such a frame stops
+    /// holding slots back once rendering has moved on.
+    private static let trackedFrames = ComputeRasteriserPointCloud.filesBufferSlotCount * 2
+
+    private let state = Mutex(State())
+
+    func beginFrame(_ frame: UInt64) {
+        state.withLock {
+            $0.framesInFlight.append(frame)
+            if $0.framesInFlight.count > Self.trackedFrames {
+                $0.framesInFlight.removeFirst($0.framesInFlight.count - Self.trackedFrames)
+            }
+        }
+    }
+
+    func endFrame(_ frame: UInt64) {
+        state.withLock { $0.framesInFlight.removeAll { $0 == frame } }
+    }
+
+    var oldestFrameInFlight: UInt64? {
+        state.withLock { $0.framesInFlight.min() }
+    }
+
+    func packCompleted(generation: Int, numBatches: Int) {
+        state.withLock { $0.completedPack = (generation, numBatches) }
+    }
+
+    func takeCompletedPack() -> (generation: Int, numBatches: Int)? {
+        state.withLock {
+            let pack = $0.completedPack
+            $0.completedPack = nil
+            return pack
+        }
+    }
 }
 
 /// A point cloud rendered by ``ComputeRasteriser``.
@@ -88,9 +135,41 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
     public private(set) var cullCounterBuffer: MTLBuffer?
     public private(set) var cullIndirectArgsBuffer: MTLBuffer?
 
+    /// Why the slot pool could not be allocated, or `nil` when it was.
+    ///
+    /// A pool that cannot be allocated holds no slots: ``freeSlotCount`` is
+    /// zero, nothing can be added and nothing is drawn. Check this after
+    /// creating or growing a cloud whose size depends on user input.
+    public private(set) var allocationFailure: AllocationFailure?
+
+    /// The reason a slot pool could not be allocated.
+    public struct AllocationFailure: Sendable, CustomStringConvertible {
+        /// Point capacity that was asked for.
+        public let requestedPoints: Int
+        /// Size of the largest single buffer the pool needs.
+        public let largestBufferBytes: Int
+        /// Largest buffer the Metal device can allocate.
+        public let deviceMaxBufferBytes: Int
+
+        public var description: String {
+            if requestedPoints > Int(UInt32.max) {
+                return "slot pool of \(requestedPoints) points exceeds the 32-bit point index (\(UInt32.max)); split the data across several clouds"
+            }
+            if largestBufferBytes > deviceMaxBufferBytes {
+                return "slot pool of \(requestedPoints) points needs a \(largestBufferBytes)-byte buffer; this device allows \(deviceMaxBufferBytes)"
+            }
+            return "the device could not allocate a slot pool of \(requestedPoints) points (largest buffer \(largestBufferBytes) bytes)"
+        }
+    }
+
     /// Optional per-point displacement (one `float3` per slot-pool point,
     /// stride 16 bytes). Bound at `Custom8` on the depth + color passes when
     /// `ComputeRasteriserConfiguration.applyDisplacement == true`.
+    ///
+    /// Reset to `nil`, along with ``tintBuffer`` and
+    /// ``prevDisplacementBuffers``, whenever the pool is reallocated to a
+    /// larger ``capacity``: a buffer sized for the old pool would be read and
+    /// written out of bounds.
     public var displacementBuffer: MTLBuffer?
 
     /// Previous frame's `displacementBuffer`, held for motion blur so the color
@@ -171,6 +250,17 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
     private var dirtySlotHi: Int = -1
     /// LIFO of free slot indices. Newest-freed wins so cache lines stay warm.
     private var freeSlots: [Int]
+    /// Slots freed while a frame that may still read them was in flight, oldest
+    /// first, each with the newest frame encoded when it was freed. Refilling
+    /// one before those frames have run would have them draw the new points
+    /// with the old batch's bounds. See ``reclaimQuarantinedSlots()``.
+    private var quarantinedSlots: [(slot: Int, frame: UInt64)] = []
+    private let completions = CloudCompletionState()
+    private var lastFrame: UInt64 = 0
+    private weak var lastReader: MTLCommandBuffer?
+    /// Bumped whenever the pool's contents are replaced wholesale, so a GPU
+    /// pack that completes afterwards is not adopted into the new contents.
+    private var gpuPackGeneration = 0
 
     // Processors read ``filesBuffer`` + ``filesBufferOffset`` directly and
     // bind the offset via their own `applyAdditionalBindings`. Sequential
@@ -299,6 +389,8 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
             }
         }
         freeSlots = (numBatches ..< capacity.maxResidentBatches).reversed()
+        quarantinedSlots.removeAll()
+        gpuPackGeneration += 1
         residentBatchCount = numBatches
         self.pointCount = pointCount
         markAllSlotsDirty()
@@ -306,11 +398,22 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
         return numBatches
     }
 
+    /// Have the CPU mirror pick up the bounds a GPU pack encoded on
+    /// `commandBuffer` writes, once it has run. The completion handler only
+    /// records that the pack finished; the mirror itself is updated on the
+    /// render thread, the next time it is flushed.
+    internal func adoptGPUBatchBounds(numBatches: Int, after commandBuffer: MTLCommandBuffer) {
+        let generation = gpuPackGeneration
+        commandBuffer.addCompletedHandler { [completions] _ in
+            completions.packCompleted(generation: generation, numBatches: numBatches)
+        }
+    }
+
     /// Copy the GPU-written per-batch `RasterBatch` structs (including the AABBs
     /// the GPU computed) back into the CPU mirror, so later mirror flushes don't
-    /// clobber them. Call from a command-buffer completion handler after a GPU
-    /// pack, or after `waitUntilCompleted`. ``batchesBuffer`` must be shared.
-    internal func adoptGPUBatchBounds(numBatches: Int) {
+    /// clobber them. Call on the render thread once the pack has completed.
+    /// ``batchesBuffer`` must be shared.
+    private func adoptGPUBatchBounds(numBatches: Int) {
         guard let batchesBuffer, numBatches > 0 else { return }
         let n = min(numBatches, capacity.maxResidentBatches)
         let ptr = batchesBuffer.contents().bindMemory(to: RasterBatch.self, capacity: n)
@@ -329,10 +432,12 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
     /// places each batch independently.
     internal func reserveContiguousSlots(_ n: Int) -> Int? {
         guard n > 0, n <= capacity.maxResidentBatches else { return nil }
+        reclaimQuarantinedSlots()
+        let quarantined = Set(quarantinedSlots.map(\.slot))
         var s = 0
         while s + n <= capacity.maxResidentBatches {
             var k = 0
-            while k < n, batchMirror[s + k].state == 0 { k += 1 }
+            while k < n, batchMirror[s + k].state == 0, !quarantined.contains(s + k) { k += 1 }
             if k == n {
                 let reserved = Set(s ..< (s + n))
                 freeSlots.removeAll { reserved.contains($0) }
@@ -369,7 +474,9 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
             batchMirror[slot].state = 0
             batchMirror[slot].numPoints = 0
         }
-        freeSlots = (0 ..< capacity.maxResidentBatches).reversed()
+        freeSlots = allocationFailure == nil ? Array((0 ..< capacity.maxResidentBatches).reversed()) : []
+        quarantinedSlots.removeAll()
+        gpuPackGeneration += 1
         residentBatchCount = 0
         pointCount = 0
         markAllSlotsDirty()
@@ -399,6 +506,8 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
     ///   ``removeBatches(slots:commit:)`` call can free the right slots.
     /// - Precondition: `freeSlotCount >= batches.count`. Call
     ///   ``removeBatches(slots:commit:)`` first if you'd otherwise overflow.
+    ///   Slots freed while a frame is still in flight take a frame or two to
+    ///   become free again; see ``reclaimingSlotCount``.
     /// - Parameter commit: if `true` (default), the GPU-visible
     ///   ``batchesBuffer`` is re-uploaded before this call returns. Pass
     ///   `false` when making many sequential calls (e.g. draining a
@@ -416,6 +525,10 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
         batches: [RasterBatch],
         commit: Bool = true
     ) -> [Int] {
+        reclaimQuarantinedSlots()
+        if let allocationFailure {
+            preconditionFailure("addBatches: \(allocationFailure)")
+        }
         precondition(batches.count <= freeSlots.count, "addBatches: not enough free slots (have \(freeSlots.count), need \(batches.count))")
         guard !batches.isEmpty else { return [] }
 
@@ -452,8 +565,9 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
     }
 
     /// Free the given slots. Their ``RasterBatch/state`` flips to `0` so the
-    /// cull kernel skips them next frame; the slots return to the free list
-    /// and may be reused by a subsequent `addBatches`.
+    /// cull kernel skips them next frame. A slot returns to the free list at
+    /// once if no frame that could read it is in flight, otherwise as soon as
+    /// those frames have run (see ``reclaimingSlotCount``).
     /// - Parameters:
     ///   - slots: Indices previously returned by `addBatches`.
     ///   - commit: see ``addBatches(positionsXYZLow:positionsXYZMed:positionsXYZHigh:colors:levels:batches:commit:)``.
@@ -467,9 +581,39 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
             batchMirror[slot].state = 0
             batchMirror[slot].numPoints = 0
             markSlotDirty(slot)
-            freeSlots.append(slot)
+            quarantinedSlots.append((slot, lastFrame))
         }
+        reclaimQuarantinedSlots()
         if commit { flushBatchMirror() }
+    }
+
+    /// Record that `commandBuffer` reads this cloud's buffers when it runs.
+    /// The rasteriser and the displacement and tint passes call this for every
+    /// command buffer they encode the cloud into; until that buffer completes,
+    /// slots freed in the meantime are not handed out again.
+    internal func willBeRead(by commandBuffer: MTLCommandBuffer) {
+        if lastReader === commandBuffer { return }
+        lastReader = commandBuffer
+        lastFrame += 1
+        let frame = lastFrame
+        completions.beginFrame(frame)
+        commandBuffer.addCompletedHandler { [completions] _ in
+            completions.endFrame(frame)
+        }
+    }
+
+    /// Move quarantined slots that no in-flight frame can read any more back
+    /// to the free list. A slot freed while frame `F` was the newest encoded
+    /// is safe once every frame up to `F` has completed.
+    private func reclaimQuarantinedSlots() {
+        guard !quarantinedSlots.isEmpty else { return }
+        let oldestInFlight = completions.oldestFrameInFlight ?? .max
+        var released = 0
+        while released < quarantinedSlots.count, quarantinedSlots[released].frame < oldestInFlight {
+            freeSlots.append(quarantinedSlots[released].slot)
+            released += 1
+        }
+        quarantinedSlots.removeFirst(released)
     }
 
     /// Re-upload the CPU-side batch mirror to the GPU-visible
@@ -524,18 +668,45 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
             count: newCapacity.maxResidentBatches
         )
         self.freeSlots = (0 ..< newCapacity.maxResidentBatches).reversed()
+        self.quarantinedSlots.removeAll()
+        self.gpuPackGeneration += 1
         self.residentBatchCount = 0
         self.pointCount = 0
+        // Sized for the old pool; the passes that own them allocate new ones.
+        displacementBuffer = nil
+        tintBuffer = nil
+        prevDisplacementBuffers.removeAll()
         allocateBuffers()
     }
 
     private func allocateBuffers() {
         let pointsCap = capacity.maxResidentPoints
-        xyzLowBuffer  = makeEmptyBuffer(length: pointsCap * 4, label: "\(label).XYZLow")
-        xyzMedBuffer  = makeEmptyBuffer(length: pointsCap * 4, label: "\(label).XYZMed")
-        xyzHighBuffer = makeEmptyBuffer(length: pointsCap * 4, label: "\(label).XYZHigh")
-        colorsBuffer  = makeEmptyBuffer(length: pointsCap * 4, label: "\(label).Colors")
-        levelsBuffer  = makeEmptyBuffer(length: pointsCap,     label: "\(label).Levels")
+        let largestBuffer = pointsCap * 4
+        let deviceMax = context.device.maxBufferLength
+        allocationFailure = nil
+        // Checked before allocating anything: point indices are 32-bit, and a
+        // request past the device limit would only fail after the smaller
+        // buffers had been allocated.
+        if pointsCap <= Int(UInt32.max), largestBuffer <= deviceMax {
+            xyzLowBuffer  = makeEmptyBuffer(length: pointsCap * 4, label: "\(label).XYZLow")
+            xyzMedBuffer  = makeEmptyBuffer(length: pointsCap * 4, label: "\(label).XYZMed")
+            xyzHighBuffer = makeEmptyBuffer(length: pointsCap * 4, label: "\(label).XYZHigh")
+            colorsBuffer  = makeEmptyBuffer(length: pointsCap * 4, label: "\(label).Colors")
+            levelsBuffer  = makeEmptyBuffer(length: pointsCap,     label: "\(label).Levels")
+        }
+        if xyzLowBuffer == nil || xyzMedBuffer == nil || xyzHighBuffer == nil || colorsBuffer == nil || levelsBuffer == nil {
+            // All or nothing: a pool missing one buffer would mark slots
+            // resident that the passes then read unbound.
+            xyzLowBuffer = nil
+            xyzMedBuffer = nil
+            xyzHighBuffer = nil
+            colorsBuffer = nil
+            levelsBuffer = nil
+            freeSlots = []
+            allocationFailure = AllocationFailure(
+                requestedPoints: pointsCap, largestBufferBytes: largestBuffer, deviceMaxBufferBytes: deviceMax
+            )
+        }
 
         let batchesByteCount = capacity.maxResidentBatches * MemoryLayout<RasterBatch>.stride
         batchesBuffer = makeEmptyBuffer(length: batchesByteCount, label: "\(label).Batches")
@@ -589,6 +760,7 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
     }
 
     private func uploadPacked(_ packed: PackedPointCloud) {
+        guard allocationFailure == nil else { return }
         let positionLow = Data(bytes: packed.xyzLow, count: packed.xyzLow.count * 4)
         let positionMed = Data(bytes: packed.xyzMed, count: packed.xyzMed.count * 4)
         let positionHigh = Data(bytes: packed.xyzHigh, count: packed.xyzHigh.count * 4)
@@ -627,6 +799,9 @@ public final class ComputeRasteriserPointCloud: Object, @unchecked Sendable {
     }
 
     private func flushBatchMirror() {
+        if let pack = completions.takeCompletedPack(), pack.generation == gpuPackGeneration {
+            adoptGPUBatchBounds(numBatches: pack.numBatches)
+        }
         guard let batchesBuffer, dirtySlotLo <= dirtySlotHi else { return }
         let stride = MemoryLayout<RasterBatch>.stride
         let lo = max(0, dirtySlotLo)
@@ -674,5 +849,18 @@ private func matrix_translation(_ t: SIMD3<Float>) -> simd_float4x4 {
 
 extension ComputeRasteriserPointCloud {
     /// Free slot count. `addBatches` requires at least `n` of these.
-    public var freeSlotCount: Int { freeSlots.count }
+    public var freeSlotCount: Int {
+        reclaimQuarantinedSlots()
+        return freeSlots.count
+    }
+
+    /// Slots that have been freed but cannot be refilled yet, because a frame
+    /// already handed to the GPU may still read them. They join
+    /// ``freeSlotCount`` once those frames have run, normally within a frame
+    /// or two, so a pool that looks full while this is non-zero is not
+    /// undersized.
+    public var reclaimingSlotCount: Int {
+        reclaimQuarantinedSlots()
+        return quarantinedSlots.count
+    }
 }

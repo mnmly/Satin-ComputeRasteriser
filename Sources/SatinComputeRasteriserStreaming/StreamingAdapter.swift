@@ -167,6 +167,11 @@ public final class StreamingAdapter {
             let depth = tagsBatchesWithHierarchyDepth ? chunk.id.depth : nil
             let batches = chunk.batches.map { Self.toRasterBatch($0, depth: depth) }
             if cloud.freeSlotCount < batches.count {
+                // No pool at all: nothing will ever fit, so say why and stop.
+                if let failure = cloud.allocationFailure {
+                    lastError = "\(failure)"
+                    break
+                }
                 // A chunk wider than the entire pool can never fit — that's a
                 // configuration error (the pool is smaller than a single
                 // chunk). Drop it permanently, otherwise it wedges the head of
@@ -186,7 +191,13 @@ public final class StreamingAdapter {
                 // source's residency model already counts it on the GPU and
                 // won't re-emit it until the scorer evicts and re-admits it,
                 // leaving a hole in the cloud while the camera holds still.
-                lastError = "slot pool full (capacity \(cloud.batchCount)); raise budget or maxResidentBatches"
+                //
+                // Slots freed this tick may still be read by a frame in flight
+                // and come back within a frame or two; waiting for them is
+                // normal and not worth reporting.
+                if cloud.freeSlotCount + cloud.reclaimingSlotCount < batches.count {
+                    lastError = "slot pool full (capacity \(cloud.batchCount)); raise budget or maxResidentBatches"
+                }
                 break
             }
             pendingCursor += 1

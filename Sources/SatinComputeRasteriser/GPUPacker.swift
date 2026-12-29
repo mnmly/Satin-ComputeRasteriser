@@ -127,8 +127,8 @@ public final class GPUPacker {
     }
 
     /// Pack GPU-resident point data into `cloud`, encoding all stages onto
-    /// `commandBuffer`. The pool is grown to fit; the CPU batch mirror is
-    /// re-synced from the GPU-written bounds via a completion handler.
+    /// `commandBuffer`. The pool is grown to fit; the CPU batch mirror picks
+    /// up the GPU-written bounds once the command buffer has completed.
     ///
     /// - Parameters:
     ///   - positions: `float3` positions, **16-byte stride** (`SIMD3<Float>`),
@@ -154,9 +154,7 @@ public final class GPUPacker {
             firstSlot: 0, numBatches: numBatches, scratch: scratch(0, count: count),
             into: cloud, commandBuffer: commandBuffer
         )
-        commandBuffer.addCompletedHandler { _ in
-            cloud.adoptGPUBatchBounds(numBatches: numBatches)
-        }
+        cloud.adoptGPUBatchBounds(numBatches: numBatches, after: commandBuffer)
     }
 
     /// Pack one chunk of GPU-resident points into a **contiguous run of pool
