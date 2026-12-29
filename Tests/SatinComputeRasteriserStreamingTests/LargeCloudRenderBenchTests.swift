@@ -29,6 +29,11 @@ import SwiftPDAL
 //                              split instead of re-splitting by demand
 //   SATIN_CR_BENCH_MIN_NODE_PX StreamingOptions.minimumChunkScreenSize, the
 //                              residency error bound (default 0 = off)
+//   SATIN_CR_BENCH_DECODE_QOS  "medium" or "high" to run the decode workers
+//                              at default or user-initiated QoS instead of
+//                              utility
+//   SATIN_CR_BENCH_DECODE_WORKERS  number of decode workers (default: one per
+//                              core, from recommendedOptions)
 //   SATIN_CR_BENCH_DUMP_DIR    write one PNG per pose here (for eyeballing
 //                              that a change didn't alter the image)
 //
@@ -249,9 +254,12 @@ private func milliseconds(_ duration: Duration) -> Double {
     let minimumNodePixels = env["SATIN_CR_BENCH_MIN_NODE_PX"].flatMap(Float.init) ?? 0
     var streams: [StreamedPointCloud] = []
     for url in urls {
-        let source = try await CopcStreamingPointCloudSource.open(
-            url, options: StreamedPointCloud.recommendedOptions(minimumChunkScreenSize: minimumNodePixels)
-        )
+        var options = StreamedPointCloud.recommendedOptions(minimumChunkScreenSize: minimumNodePixels)
+        if let workers = env["SATIN_CR_BENCH_DECODE_WORKERS"].flatMap(Int.init), workers > 0 {
+            options.maxInFlightLoads = options.maxInFlightLoads / options.decodeConcurrency * workers
+            options.decodeConcurrency = workers
+        }
+        let source = try await CopcStreamingPointCloudSource.open(url, options: options)
         streams.append(StreamedPointCloud(
             source: source,
             context: context,
@@ -260,6 +268,16 @@ private func milliseconds(_ duration: Duration) -> Double {
             maxSlots: StreamedPointCloud.defaultMaxSlots / urls.count,
             label: url.deletingPathExtension().lastPathComponent
         ))
+    }
+    // Decode workers default to utility QoS, which keeps them off the fastest
+    // cores so they never compete with a live render loop.
+    let decodePriority: TaskPriority? = switch env["SATIN_CR_BENCH_DECODE_QOS"] {
+    case "high": .userInitiated
+    case "medium": .medium
+    default: nil
+    }
+    if let decodePriority {
+        for stream in streams { stream.source.setDecodeWorkerPriority(decodePriority) }
     }
     let openMS = milliseconds(ContinuousClock.now - openClock)
     // Same sharing the example app does: an equal split to start, then
