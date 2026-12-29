@@ -51,7 +51,7 @@ Not implemented yet:
 
 Both `SatinComputeRasteriser` and `SatinComputeRasteriserStreaming` build for
 macOS and iOS (device + simulator). The streaming target's COPC/PDAL slices
-ship via [SwiftPDAL 1.32.0+](https://github.com/mnmly/SwiftPDAL/releases/tag/1.32.0).
+ship via [SwiftPDAL 1.33.0+](https://github.com/mnmly/SwiftPDAL/releases/tag/1.33.0).
 
 The package depends on Satin:
 

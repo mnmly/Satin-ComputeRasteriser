@@ -13,7 +13,7 @@ Release and will mislead profiling).
 
 Streaming depends on a patched `lazperf` shipped in
 `copclib-1.2.0.xcframework` (the package pins
-[`SwiftPDAL` 1.32.0+](https://github.com/mnmly/SwiftPDAL/releases/tag/1.32.0)).
+[`SwiftPDAL` 1.33.0+](https://github.com/mnmly/SwiftPDAL/releases/tag/1.33.0)).
 No app-side action required; the optimization sits behind the existing
 `CxxCOPC` C bridge.
 
